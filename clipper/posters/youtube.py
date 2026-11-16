@@ -1,0 +1,81 @@
+"""Uploads Shorts with the official YouTube Data API v3.
+
+One-time setup: python -m clipper auth-youtube   (opens a browser to sign in)
+"""
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+
+from ..config import ROOT
+from . import full_description
+
+log = logging.getLogger("youtube")
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
+          "https://www.googleapis.com/auth/youtube.readonly"]
+
+
+def _creds(cfg, interactive: bool = False):
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+
+    yc = cfg["posting"]["youtube_api"]
+    token = ROOT / yc["token_file"]
+    creds = Credentials.from_authorized_user_file(str(token), SCOPES) if token.exists() else None
+    if creds and creds.expired and creds.refresh_token:
+        creds.refresh(Request())
+        token.write_text(creds.to_json(), encoding="utf-8")
+    if (not creds or not creds.valid) and interactive:
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        flow = InstalledAppFlow.from_client_secrets_file(str(ROOT / yc["client_secret_file"]), SCOPES)
+        creds = flow.run_local_server(port=0)
+        token.parent.mkdir(parents=True, exist_ok=True)
+        token.write_text(creds.to_json(), encoding="utf-8")
+    if not creds or not creds.valid:
+        raise RuntimeError("YouTube not authorized: run  python -m clipper auth-youtube")
+    return creds
+
+
+def service(cfg, interactive=False):
+    from googleapiclient.discovery import build
+    return build("youtube", "v3", credentials=_creds(cfg, interactive), cache_discovery=False)
+
+
+class YouTubePoster:
+    name = "youtube"
+    counts_as_post = True
+
+    def post(self, cfg, clip) -> str:
+        from googleapiclient.http import MediaFileUpload
+
+        yc = cfg["posting"]["youtube_api"]
+        tags = [t.lstrip("#") for t in json.loads(clip["hashtags"] or "[]")]
+        title = clip["yt_title"][:95]
+        if "#shorts" not in title.lower() and len(title) < 88:
+            title += " #shorts"
+        body = {
+            "snippet": {"title": title, "description": full_description(clip, cfg)[:4900],
+                        "tags": tags + [clip["creator"], "gta 6"], "categoryId": "20"},  # 20 = Gaming
+            "status": {"privacyStatus": yc.get("privacy", "public"), "selfDeclaredMadeForKids": False},
+        }
+        media = MediaFileUpload(clip["file"], mimetype="video/mp4", chunksize=8 * 1024 * 1024, resumable=True)
+        req = service(cfg).videos().insert(part="snippet,status", body=body, media_body=media)
+        resp = None
+        while resp is None:
+            _status, resp = req.next_chunk()
+        vid = resp["id"]
+        log.info("uploaded https://youtube.com/shorts/%s", vid)
+        return vid
+
+
+def stats(cfg, video_ids: list[str]) -> dict[str, int]:
+    if not video_ids:
+        return {}
+    out = {}
+    yt = service(cfg)
+    for i in range(0, len(video_ids), 50):
+        r = yt.videos().list(part="statistics", id=",".join(video_ids[i:i + 50])).execute()
+        for it in r.get("items", []):
+            out[it["id"]] = int(it["statistics"].get("viewCount", 0))
+    return out

@@ -1,0 +1,153 @@
+# GTA 6 Auto-Clipper config. Times are in your local timezone (set below).
+timezone: America/New_York
+
+paths:
+  work_dir: data            # downloads, renders, database, logs live here
+  format_rules: format_rules.md
+
+claude:
+  model: claude-opus-5-5
+  effort: medium            # low = cheaper, high = pickier moment selection
+
+whisper:
+  model: small              # tiny/base/small/medium; small is a good CPU default
+  device: auto              # auto / cpu / cuda
+
+# ---------------------------------------------------------------------------
+# Watch list. Only add creators who openly allow clipping or run a clip program.
+#   handle:     the @handle of the channel (the program looks up the channel ID)
+#   priority:   1 = Vanoss crew (first), 2 = streamers
+#   mode:       videos  -> download uploads and cut our own clips
+#               signal  -> clipping/Shorts channel: we follow its new Shorts, find
+#                          the ORIGINAL source video it links to, and cut our own
+#                          version of that moment from the source (fast path).
+#   poll_minutes: how often to check this channel
+#   credit:     how we credit the creator in titles/descriptions
+# ---------------------------------------------------------------------------
+creators:
+  - name: Vanoss Gaming
+    credit: "@VanossGaming"
+    priority: 1
+    clipping_allowed: unverified   # set to "yes" once you've confirmed
+    channels:
+      - {handle: "@VanossGaming", mode: videos, poll_minutes: 7}
+  - name: H2O Delirious
+    credit: "@H2ODelirious"
+    priority: 1
+    clipping_allowed: unverified
+    channels:
+      - {handle: "@H2ODelirious", mode: videos, poll_minutes: 7}
+  - name: Daithi De Nogla
+    credit: "@DaithiDeNogla"
+    priority: 1
+    clipping_allowed: unverified
+    channels:
+      - {handle: "@DaithiDeNogla", mode: videos, poll_minutes: 7}
+  - name: I AM WILDCAT
+    credit: "@IAMWILDCAT"
+    priority: 1
+    clipping_allowed: unverified
+    channels:
+      - {handle: "@IAMWILDCAT", mode: videos, poll_minutes: 7}
+  - name: Kai Cenat
+    credit: "@KaiCenat"
+    priority: 2
+    clipping_allowed: unverified
+    channels:
+      - {handle: "@KaiCenat", mode: videos, poll_minutes: 10}
+      - {handle: "@KaiCenatLive", mode: videos, poll_minutes: 10}
+      # Clip channels are added by: python -m clipper discover   (mode: signal, poll 2-3 min)
+  - name: Lacy
+    credit: "@Lacy"
+    priority: 2
+    clipping_allowed: unverified
+    channels: []
+  - name: Stable Ronaldo
+    credit: "@StableRonaldo"
+    priority: 2
+    clipping_allowed: unverified
+    channels: []
+  - name: Marlon
+    credit: "@Marlon"
+    priority: 2
+    clipping_allowed: unverified
+    channels: []
+  - name: Jynxzi
+    credit: "@Jynxzi"
+    priority: 2
+    clipping_allowed: unverified
+    channels: []
+
+# Only creators with clipping_allowed: yes get clipped. Flip this to false to
+# also process "unverified" ones (your call; copyright risk is yours).
+require_clipping_permission: false
+
+backfill_per_channel: 2     # on the first poll, also clip this many recent uploads
+max_video_age_days: 3       # ignore uploads older than this
+max_clip_age_days: 5        # unposted clips older than this are dropped
+keep_source_videos: false   # delete downloads after clipping (saves disk)
+
+clips:
+  min_seconds: 25
+  max_seconds: 59           # stay under 60 so it's always a Short
+  max_clips_per_video: 3    # a 30-min video gives a few clips, not 30
+  min_score: 7              # Claude scores moments 1-10; below this is dropped
+  max_video_minutes: 240    # longer than this = VOD sweep (later phase)
+  layout: blur              # blur = zoomed gameplay over blurred fill; fill = full-height crop
+  gta6_keywords: ["gta 6", "gta vi", "gta6", "grand theft auto vi", "vice city", "leonida"]
+
+# ---------------------------------------------------------------------------
+# Posting schedule. Phases switch automatically by date. No end date: the last
+# phase keeps going forever.
+# ---------------------------------------------------------------------------
+schedule:
+  phases:
+    - name: warmup            # Nov 17-18: slow, irregular, still a decent amount
+      start: "2026-11-17"
+      posts_per_day: 6
+      min_gap_minutes: 45
+      jitter_minutes: 40      # random extra gap so times look natural
+      active_hours: [9, 23]   # only post between 9:00 and 23:00
+    - name: launch            # Nov 19: GTA 6 launch day
+      start: "2026-11-19"
+      posts_per_day: 20
+      min_gap_minutes: 15
+      jitter_minutes: 15
+      active_hours: [8, 24]
+    - name: hype              # Nov 20 onward, keeps running
+      start: "2026-11-20"
+      posts_per_day: 16
+      min_gap_minutes: 15
+      jitter_minutes: 20
+      active_hours: [8, 24]
+  # Safety: after this many upload errors in 6 hours, double the gaps; after
+  # twice as many, pause posting for 6 hours and alert.
+  error_slowdown_threshold: 3
+
+posting:
+  # Which posters to use. Each finished clip goes to every enabled poster.
+  youtube_api:
+    enabled: true
+    privacy: public           # unverified Google apps are forced to private; see README
+    client_secret_file: secrets/youtube_client_secret.json
+    token_file: secrets/youtube_token.json
+    daily_upload_cap: 6       # default API quota is ~6 uploads/day (1600 units each)
+  tiktok_api:
+    enabled: false            # turn on after you register a TikTok developer app
+    mode: draft               # draft = lands in your TikTok inbox to post from phone
+    token_file: secrets/tiktok_token.json
+  outbox_folder:
+    enabled: true             # always copies video + caption.txt to data/outbox
+                              # (for posting by hand, or a poster agent, or a sync folder)
+
+alerts:
+  # ntfy.sh is the easiest phone push: install the ntfy app, subscribe to your topic.
+  ntfy_topic: ""              # e.g. "miles-clipper-<random words>"  (keep it unguessable)
+  email:
+    enabled: false
+    smtp_host: smtp.gmail.com
+    smtp_port: 587
+    username: ""              # your gmail address
+    to: ""                    # where alerts go (can be your carrier's SMS gateway)
+    # password comes from env var CLIPPER_SMTP_PASSWORD (a Gmail App Password)
+  daily_summary_hour: 22
