@@ -1,13 +1,13 @@
-"""GTA 6 Auto-Clipper.
+"""Auto-Clipper.
 
-  python -m clipper run              run forever (poll, clip, post, alert)
-  python -m clipper test URL         end-to-end test: clip one video and post its best clip now
-  python -m clipper post-now         post the next ready clip immediately (ignores pacing)
-  python -m clipper status           queue / clips / posts overview
-  python -m clipper discover         find clipping channels for each creator
-  python -m clipper auth-youtube     one-time YouTube sign-in
-  python -m clipper auth-tiktok      one-time TikTok sign-in
-  python -m clipper summary          send the daily summary now
+  python -m clipper run            everything: dashboard (http://localhost:8765), following,
+                                   clipping, scheduling/posting, alerts, learning
+  python -m clipper test URL       clip one video / VOD / Twitch clip right now and show the result
+  python -m clipper follow URL     follow a channel from the command line
+  python -m clipper status         queue / clips / posting overview
+  python -m clipper research       study top Shorts in your niche -> learned_rules.md
+  python -m clipper learn          learn from your own posts' views -> learned_rules.md
+  python -m clipper summary        send the daily summary now
 """
 from __future__ import annotations
 
@@ -19,14 +19,11 @@ import platform
 import subprocess
 import sys
 import threading
-import time
 import traceback
-from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from . import alerts, config, pacing, pipeline, watcher
+from . import alerts, analytics, config, pipeline, scheduler, sources, web
 from .db import DB, utcnow
-from .posters import enabled_posters
 
 log = logging.getLogger("clipper")
 STOP = threading.Event()
@@ -35,228 +32,182 @@ STOP = threading.Event()
 def setup_logging(cfg):
     logdir = cfg.work_dir / "logs"
     logdir.mkdir(exist_ok=True)
-    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)-8s %(message)s")
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)-9s %(message)s")
     root = logging.getLogger()
     root.setLevel(logging.INFO)
-    fh = logging.handlers.RotatingFileHandler(logdir / "clipper.log", maxBytes=5_000_000, backupCount=5,
-                                              encoding="utf-8")
-    fh.setFormatter(fmt)
-    eh = logging.handlers.RotatingFileHandler(logdir / "errors.log", maxBytes=2_000_000, backupCount=3,
-                                              encoding="utf-8")
-    eh.setLevel(logging.WARNING)
-    eh.setFormatter(fmt)
+    for path, level in ((logdir / "clipper.log", logging.INFO), (logdir / "errors.log", logging.WARNING)):
+        h = logging.handlers.RotatingFileHandler(path, maxBytes=5_000_000, backupCount=5, encoding="utf-8")
+        h.setLevel(level)
+        h.setFormatter(fmt)
+        root.addHandler(h)
     sh = logging.StreamHandler()
     sh.setFormatter(fmt)
-    for h in (fh, eh, sh):
-        root.addHandler(h)
-    for noisy in ("googleapiclient", "httpx", "urllib3", "faster_whisper"):
+    root.addHandler(sh)
+    for noisy in ("googleapiclient", "httpx", "urllib3", "faster_whisper", "anthropic"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def keep_awake():
-    """Stop the computer sleeping while this process runs."""
-    system = platform.system()
-    if system == "Windows":
+    if platform.system() == "Windows":
         import ctypes
-        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)  # CONTINUOUS | SYSTEM_REQUIRED
-    elif system == "Darwin":
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
+    elif platform.system() == "Darwin":
         subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
 
 
-# --------------------------------------------------------------------------- posting
-def post_clip(cfg, db: DB, clip) -> bool:
-    now = cfg.now()
-    any_ok = False
-    real = [p for p in enabled_posters(cfg) if p.counts_as_post]
-    for poster in enabled_posters(cfg):
-        if poster.name == "youtube":
-            cap = cfg["posting"]["youtube_api"].get("daily_upload_cap", 6)
-            if pacing.posts_today(cfg, db, now, "youtube") >= cap:
-                log.info("youtube daily upload cap (%s) reached; skipping youtube for this clip", cap)
-                continue
-        try:
-            ext = poster.post(cfg, clip)
-            db.add_post(clip["id"], poster.name, "ok", external_id=ext)
-            if poster.counts_as_post or not real:
-                any_ok = True
-            log.info("posted clip %s to %s (%s)", clip["id"], poster.name, ext)
-        except Exception as e:  # noqa: BLE001
-            msg = f"{type(e).__name__}: {e}"
-            db.add_post(clip["id"], poster.name, "error", error=msg[:2000])
-            log.error("post to %s failed: %s", poster.name, msg)
-            urgent = any(k in msg.lower() for k in ("forbidden", "suspend", "strike", "terminated",
-                                                    "limitexceeded", "quota", "spam", "policy"))
-            alerts.send(cfg, f"{poster.name} upload failed", f"{clip['yt_title']}\n{msg[:500]}", urgent=urgent)
-    if any_ok:
-        db.x("UPDATE clips SET status='posted' WHERE id=?", clip["id"])
-    else:
-        fails = db.one("SELECT COUNT(*) n FROM posts WHERE clip_id=? AND status='error'", clip["id"])["n"]
-        if fails >= 3:
-            db.x("UPDATE clips SET status='failed' WHERE id=?", clip["id"])
-    th = cfg["schedule"].get("error_slowdown_threshold", 3)
-    if pacing.recent_errors(db) >= th * 2 and not db.kv_get("pause_until_alerted") == utcnow()[:13]:
-        until = (cfg.now() + timedelta(hours=6)).isoformat(timespec="seconds")
-        db.kv_set("pause_until", until)
-        db.kv_set("pause_until_alerted", utcnow()[:13])
-        alerts.send(cfg, "posting paused 6h", f"Too many upload errors. Paused until {until}. "
-                    "Check data/logs/errors.log.", urgent=True)
-    return any_ok
-
-
-def try_post(cfg, db: DB):
-    now = cfg.now()
-    ok, why = pacing.can_post_now(cfg, db, now)
-    if not ok:
+def seed_follows(cfg, db: DB):
+    if db.kv_get("seeded"):
         return
-    clip = pacing.next_clip(cfg, db)
-    if not clip:
-        return
-    post_clip(cfg, db, clip)
-    nxt = pacing.schedule_next(cfg, db, now)
-    log.info("next post slot: %s (phase %s)", nxt.strftime("%a %H:%M"), pacing.current_phase(cfg, now)["name"])
-
-
-# --------------------------------------------------------------------------- summary
-def daily_summary(cfg, db: DB) -> str:
-    since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
-    posts = db.q("SELECT p.platform, p.status, p.external_id, c.yt_title FROM posts p JOIN clips c "
-                 "ON c.id=p.clip_id WHERE p.created_at>=?", since)
-    ok = Counter(p["platform"] for p in posts if p["status"] == "ok")
-    errs = sum(1 for p in posts if p["status"] == "error")
-    ready = db.one("SELECT COUNT(*) n FROM clips WHERE status='ready'")["n"]
-    lines = [f"posts (24h): " + (", ".join(f"{k} {v}" for k, v in ok.items()) or "none"),
-             f"upload errors: {errs}", f"clips waiting: {ready}",
-             f"phase: {pacing.current_phase(cfg, cfg.now())['name']}"]
-    yt_ids = {p["external_id"]: p["yt_title"] for p in posts if p["platform"] == "youtube" and p["status"] == "ok"}
-    if yt_ids:
+    for s in cfg.get("seed_follows") or []:
         try:
-            from .posters.youtube import stats
-            views = stats(cfg, list(yt_ids))
-            if views:
-                top = max(views, key=views.get)
-                lines.append(f"views on today's posts: {sum(views.values())}")
-                lines.append(f"top clip: {yt_ids[top]} ({views[top]} views) https://youtube.com/shorts/{top}")
-        except Exception as e:  # noqa: BLE001
-            lines.append(f"(couldn't fetch views: {e})")
-    return "\n".join(lines)
+            plat, ident, url = sources.parse_url(s["url"])
+            db.add_follow(plat, ident, url, s.get("name") or ident, priority=int(s.get("priority", 2)),
+                          poll_minutes=float(cfg["follow_defaults"]["poll_minutes"]))
+        except ValueError as e:
+            log.warning("seed %s: %s", s, e)
+    db.kv_set("seeded", True)
 
 
-# --------------------------------------------------------------------------- loops
+# ------------------------------------------------------------------ loops
 def worker_loop(cfg):
-    db = DB(cfg.work_dir / "clipper.db")
+    db = DB(cfg.db_path)
     while not STOP.is_set():
         row = db.next_video()
         if not row:
-            STOP.wait(20)
+            STOP.wait(15)
             continue
         try:
-            log.info("processing %s: %s (%s)", row["video_id"], row["title"], row["creator"])
-            pipeline.process_video(cfg, db, row)
+            log.info("processing %s: %s (%s)", row["key"], row["title"] or row["url"], row["creator"])
+            pipeline.process(cfg, db, row)
         except Exception as e:  # noqa: BLE001
-            log.error("processing %s failed: %s\n%s", row["video_id"], e, traceback.format_exc())
-            attempts = db.one("SELECT attempts FROM videos WHERE video_id=?", row["video_id"])["attempts"]
-            db.set_video(row["video_id"], "failed" if attempts >= 3 else "new", str(e)[:500])
-            if attempts >= 3:
+            log.error("processing %s failed: %s\n%s", row["key"], e, traceback.format_exc())
+            att = db.one("SELECT attempts FROM videos WHERE key=?", row["key"])["attempts"]
+            db.set_video(row["key"], "failed" if att >= 3 else "new", str(e)[:500])
+            if att >= 3:
                 alerts.send(cfg, "video failed", f"{row['title']}\n{str(e)[:400]}")
+
+
+def every(db: DB, name: str, hours: float) -> bool:
+    last = db.kv_get(f"job:{name}")
+    if last and datetime.now(timezone.utc) - datetime.fromisoformat(last) < timedelta(hours=hours):
+        return False
+    db.kv_set(f"job:{name}", utcnow())
+    return True
+
+
+def background_jobs(cfg, db: DB):
+    if every(db, "stats", 3):
+        analytics.refresh_stats(cfg, db)
+    if every(db, "learn", 24 * 7):
+        try:
+            analytics.learn_from_results(cfg, db)
+        except Exception as e:  # noqa: BLE001
+            log.warning("learning failed: %s", e)
+    if every(db, "research", 24 * 7):
+        try:
+            analytics.research(cfg, db)
+        except Exception as e:  # noqa: BLE001
+            log.warning("research failed: %s", e)
+    now = cfg.now()
+    if now.hour == cfg["alerts"].get("daily_summary_hour", 22) and db.kv_get("summary_date") != str(now.date()):
+        db.kv_set("summary_date", str(now.date()))
+        alerts.send(cfg, "daily summary", analytics.daily_summary(cfg, db))
+
+
+def jobs_loop(cfg):
+    db = DB(cfg.db_path)
+    while not STOP.is_set():
+        try:
+            background_jobs(cfg, db)
+        except Exception as e:  # noqa: BLE001
+            log.warning("background job failed: %s", e)
+        STOP.wait(300)
 
 
 def run(cfg):
     keep_awake()
-    db = DB(cfg.work_dir / "clipper.db")
-    alerts.send(cfg, "clipper started", f"phase: {pacing.current_phase(cfg, cfg.now())['name']}, "
-                f"{len(cfg.channels)} channels watched")
-    w = threading.Thread(target=worker_loop, args=(cfg,), daemon=True, name="worker")
-    w.start()
+    db = DB(cfg.db_path)
+    seed_follows(cfg, db)
+    web.apply_saved_settings(cfg, db)
+    web.serve(cfg)
+    threads = [threading.Thread(target=worker_loop, args=(cfg,), daemon=True, name="worker"),
+               threading.Thread(target=jobs_loop, args=(cfg,), daemon=True, name="jobs")]
+    for t in threads:
+        t.start()
+    alerts.send(cfg, "clipper started", f"mode {cfg['posting'].get('mode')}; dashboard http://localhost:"
+                f"{cfg.get('dashboard', {}).get('port', 8765)}")
     while not STOP.is_set():
-        for ch in watcher.due_channels(cfg, db):
+        for f in sources.due_follows(db):
             try:
-                watcher.poll_channel(cfg, db, ch)
+                sources.poll(cfg, db, f)
             except Exception as e:  # noqa: BLE001
-                log.warning("poll %s failed: %s", ch.handle, e)
-        # re-open videos that were live/processing on YouTube's side
-        retry = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat(timespec="seconds")
+                log.warning("checking %s (%s) failed: %s", f["name"], f["platform"], e)
+        retry = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat(timespec="seconds")
         db.x("UPDATE videos SET status='new' WHERE status='waiting' AND updated_at < ?", retry)
         try:
-            try_post(cfg, db)
+            scheduler.tick(cfg, db)
         except Exception as e:  # noqa: BLE001
             log.error("posting step failed: %s\n%s", e, traceback.format_exc())
-        now = cfg.now()
-        if now.hour == cfg["alerts"].get("daily_summary_hour", 22) and db.kv_get("summary_date") != now.date().isoformat():
-            db.kv_set("summary_date", now.date().isoformat())
-            alerts.send(cfg, "daily summary", daily_summary(cfg, db))
-        if not w.is_alive():
-            raise RuntimeError("worker thread died")
+        if not all(t.is_alive() for t in threads):
+            raise RuntimeError("a worker thread died")
         STOP.wait(30)
 
 
-# --------------------------------------------------------------------------- commands
+# ------------------------------------------------------------------ commands
 def cmd_test(cfg, url: str):
-    """Clip one video and post its first clip right away."""
-    db = DB(cfg.work_dir / "clipper.db")
+    """Clip one link right now (no following needed)."""
     import yt_dlp
+    db = DB(cfg.db_path)
     with yt_dlp.YoutubeDL({"quiet": True, "skip_download": True}) as ydl:
         info = ydl.extract_info(url, download=False)
-    vid = info["id"]
-    handle = "@" + (info.get("uploader_id") or "").lstrip("@")
-    creator = next((c.creator for c in cfg.channels if c.handle.lower() == handle.lower()), None)
-    creator = creator or cfg["creators"][0]["name"]
-    db.add_video(vid, creator, 1, info.get("webpage_url", url), title=info.get("title"),
-                 published=utcnow(), status="new")
-    db.x("UPDATE videos SET status='new', attempts=0 WHERE video_id=?", vid)
-    n = pipeline.process_video(cfg, db, db.one("SELECT * FROM videos WHERE video_id=?", vid))
-    print(f"{n} clips made")
-    clip = db.one("SELECT * FROM clips WHERE video_id=? AND status='ready' ORDER BY start LIMIT 1", vid)
-    if clip:
-        print("posting:", clip["yt_title"], clip["file"])
-        print("ok" if post_clip(cfg, db, clip) else "FAILED (see data/logs/errors.log)")
+    host = url.lower()
+    if "clips.twitch.tv" in host or "/clip/" in host:
+        plat = "twitch_clip"
+    elif "kick.com" in host and "clip" in host:
+        plat = "kick_clip"
+    elif "twitch.tv" in host:
+        plat = "twitch"
+    elif "kick.com" in host:
+        plat = "kick"
+    else:
+        plat = "youtube"
+    name = info.get("uploader") or info.get("channel") or "test"
+    fid = db.add_follow("test", name.lower(), url, name, priority=1, clipping_allowed=1)
+    db.x("UPDATE follows SET active=0 WHERE id=?", fid)
+    vid = str(info["id"]).lstrip("v") if plat == "twitch" else str(info["id"])
+    db.add_video(plat, vid, db.follow(fid), info.get("webpage_url", url), title=info.get("title"))
+    db.x("UPDATE videos SET status='new', attempts=0 WHERE key=?", f"{plat}:{vid}")
+    n = pipeline.process(cfg, db, db.one("SELECT * FROM videos WHERE key=?", f"{plat}:{vid}"))
+    print(f"\n{n} clip(s) made. See them in the dashboard (python -m clipper run) or in {cfg.work_dir / 'clips'}")
+    for c in db.q("SELECT * FROM clips WHERE video_key=?", f"{plat}:{vid}"):
+        print(f"  #{c['id']} part {c['part']}/{c['parts']} score {c['score']}: {c['yt_title']}\n      {c['file']}")
 
 
 def cmd_status(cfg):
-    db = DB(cfg.work_dir / "clipper.db")
-    now = cfg.now()
-    print("phase:", pacing.current_phase(cfg, now)["name"], "| can post:", pacing.can_post_now(cfg, db, now))
-    for title, sql in [("videos", "SELECT status, COUNT(*) n FROM videos GROUP BY status"),
-                       ("clips", "SELECT status, COUNT(*) n FROM clips GROUP BY status"),
-                       ("posts", "SELECT platform||' '||status AS status, COUNT(*) n FROM posts GROUP BY 1")]:
-        print(f"{title}: " + ", ".join(f"{r['status']} {r['n']}" for r in db.q(sql)))
-    print("\nnext up:")
-    for r in db.q("SELECT id, creator, is_gta6, score, yt_title FROM clips WHERE status='ready' "
-                  "ORDER BY is_gta6 DESC, priority, start LIMIT 10"):
-        print(f"  #{r['id']} [{r['creator']}] {'GTA6 ' if r['is_gta6'] else ''}{r['score']}/10 {r['yt_title']}")
-
-
-def cmd_discover(cfg):
-    """Search YouTube for each creator's clip/Shorts channels and print candidates."""
-    import yt_dlp
-    for c in cfg["creators"]:
-        counts: Counter = Counter()
-        names = {}
-        for q in (f"{c['name']} clips", f"{c['name']} shorts", f"{c['name']} funny moments"):
-            with yt_dlp.YoutubeDL({"quiet": True, "extract_flat": True, "skip_download": True}) as ydl:
-                res = ydl.extract_info(f"ytsearch25:{q}", download=False)
-            for e in res.get("entries") or []:
-                cid, name = e.get("channel_id"), e.get("channel") or e.get("uploader")
-                if cid and name:
-                    counts[cid] += 1
-                    names[cid] = name
-        print(f"\n== {c['name']} ==")
-        for cid, n in counts.most_common(8):
-            print(f"  {n:2d} hits  {names[cid]:40s} https://www.youtube.com/channel/{cid}")
-    print("\nAdd the real clip channels to config.yaml under that creator, e.g.\n"
-          "  - {handle: \"@SomeClipChannel\", channel_id: \"UC...\", mode: signal, poll_minutes: 2.5}")
+    db = DB(cfg.db_path)
+    web.apply_saved_settings(cfg, db)
+    st = scheduler.status(cfg, db)
+    print(f"mode {st['mode']} | ramp step {st['step']} ({st['per_day']}/day) | today {st['posted_today']} | {st['why']}")
+    for title, sql in [("follows", "SELECT platform||' '||kind AS s, COUNT(*) n FROM follows WHERE active=1 GROUP BY 1"),
+                       ("videos", "SELECT status AS s, COUNT(*) n FROM videos GROUP BY status"),
+                       ("clips", "SELECT mode||' '||status AS s, COUNT(*) n FROM clips GROUP BY 1"),
+                       ("posts", "SELECT platform||' '||status AS s, COUNT(*) n FROM posts GROUP BY 1")]:
+        print(f"{title}: " + (", ".join(f"{r['s']} {r['n']}" for r in db.q(sql)) or "-"))
+    print("\nstrongest waiting clips:")
+    for c in scheduler.candidates(cfg, db)[:10]:
+        print(f"  #{c['id']} [{c['creator']}] {c['mode']} score {c['score']} heat {c['heat']}: {c['yt_title']}")
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="clipper", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["run", "test", "post-now", "status", "discover",
-                                        "auth-youtube", "auth-tiktok", "summary"])
+    ap.add_argument("command", choices=["run", "test", "follow", "status", "research", "learn", "summary"])
     ap.add_argument("arg", nargs="?")
     ap.add_argument("--config")
     a = ap.parse_args(argv)
     cfg = config.load(a.config)
     setup_logging(cfg)
-
+    db = DB(cfg.db_path)
     if a.command == "run":
         try:
             run(cfg)
@@ -264,29 +215,24 @@ def main(argv=None):
             STOP.set()
         except Exception as e:  # noqa: BLE001
             log.critical("crashed: %s\n%s", e, traceback.format_exc())
-            alerts.send(cfg, "clipper CRASHED (auto-restarting)", f"{type(e).__name__}: {e}", urgent=True)
+            alerts.send(cfg, "clipper CRASHED (restarting)", f"{type(e).__name__}: {e}", urgent=True)
             sys.exit(1)
     elif a.command == "test":
         if not a.arg:
-            sys.exit("usage: python -m clipper test <youtube url>")
+            sys.exit("usage: python -m clipper test <link>")
         cmd_test(cfg, a.arg)
-    elif a.command == "post-now":
-        db = DB(cfg.work_dir / "clipper.db")
-        clip = pacing.next_clip(cfg, db)
-        print(post_clip(cfg, db, clip) if clip else "no clip ready")
+    elif a.command == "follow":
+        plat, ident, url = sources.parse_url(a.arg or "")
+        db.add_follow(plat, ident, url, sources.lookup_name(plat, url, ident))
+        print("following", url)
     elif a.command == "status":
         cmd_status(cfg)
-    elif a.command == "discover":
-        cmd_discover(cfg)
-    elif a.command == "auth-youtube":
-        from .posters.youtube import service
-        ch = service(cfg, interactive=True).channels().list(part="snippet", mine=True).execute()
-        print("YouTube authorized for:", [i["snippet"]["title"] for i in ch.get("items", [])])
-    elif a.command == "auth-tiktok":
-        from .posters.tiktok import authorize_interactive
-        authorize_interactive(cfg)
+    elif a.command == "research":
+        print("updated learned_rules.md" if analytics.research(cfg, db) else "nothing found")
+    elif a.command == "learn":
+        print("updated learned_rules.md" if analytics.learn_from_results(cfg, db) else "not enough data yet")
     elif a.command == "summary":
-        text = daily_summary(cfg, DB(cfg.work_dir / "clipper.db"))
+        text = analytics.daily_summary(cfg, db)
         print(text)
         alerts.send(cfg, "daily summary", text)
 

@@ -18,6 +18,11 @@ freely; changes take effect on the next video. The research phase should keep re
   - a streamer literally saying "clip that" or chat exploding
 - Skip: sponsor reads, intros/outros, gameplay without talking, anything that needs
   10 minutes of context to be funny, slurs, anything sexual involving anyone.
+- Multi-part: only when the story genuinely runs longer than one Short (a heist that goes
+  wrong over 2 minutes, a long troll). Each part must end on a cliffhanger and part 1 must
+  work on its own. Funny one-off moments are always a single part.
+- Prefer moments where the signals agree: chat spiking, loud laughing/screaming, viewers
+  timestamping it in comments, or the streamer saying "clip that".
 - Score each moment 1–10 for "would a stranger scrolling stop and watch to the end".
   Only keep 7+.
 
@@ -31,6 +36,9 @@ freely; changes take effect on the next video. The research phase should keep re
 ## Hook title (on screen)
 - Lowercase or sentence case, max 6 words, no hashtags, no emojis (one at most).
 - States the tension, not the punchline. e.g. "nogla trusted the wrong guy", "he did NOT see that coming".
+
+## Instagram caption
+- Same voice as TikTok, can be a touch longer; 3–5 hashtags at the end.
 
 ## Post caption (title / description)
 - Sounds like a person, not a brand: short, casual, lowercase is fine, slang from the

@@ -1,8 +1,9 @@
-"""Download (yt-dlp) and transcribe (faster-whisper)."""
+"""Downloading (yt-dlp), transcription (faster-whisper) and audio loudness."""
 from __future__ import annotations
 
 import json
 import logging
+import subprocess
 from pathlib import Path
 
 import yt_dlp
@@ -11,70 +12,127 @@ log = logging.getLogger("media")
 
 
 class NotReady(Exception):
-    """Video is live / upcoming / still processing: try again later."""
+    """Live / upcoming / still processing: try again later."""
 
 
 def probe(url: str) -> dict:
     with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True}) as ydl:
         info = ydl.extract_info(url, download=False)
-    if info.get("live_status") in ("is_live", "is_upcoming", "post_live"):
-        raise NotReady(info.get("live_status"))
+    if info.get("live_status") in ("is_live", "is_upcoming", "post_live") or info.get("is_live"):
+        raise NotReady(info.get("live_status") or "live")
     return info
 
 
-def download(url: str, out_dir: Path, section: tuple[float, float] | None = None) -> Path:
-    """Download best <=1080p mp4. With `section`, only that time range is fetched."""
+def _ydl_download(url: str, opts: dict) -> None:
+    base = {"quiet": True, "no_warnings": True, "overwrites": True, "retries": 10,
+            "fragment_retries": 20, "concurrent_fragment_downloads": 4}
+    with yt_dlp.YoutubeDL({**base, **opts}) as ydl:
+        ydl.download([url])
+
+
+def _newest(out_dir: Path, stem: str) -> Path:
+    files = [p for p in out_dir.glob(f"{stem}.*") if p.suffix not in (".json", ".part", ".ytdl")]
+    if not files:
+        raise RuntimeError(f"download produced no {stem} file")
+    return max(files, key=lambda p: p.stat().st_mtime)
+
+
+VIDEO_FMT = "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b"
+
+
+def download_video(url: str, out_dir: Path, stem: str = "source",
+                   section: tuple[float, float] | None = None) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "format": "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
-        "merge_output_format": "mp4",
-        "outtmpl": str(out_dir / "source.%(ext)s"),
-        "overwrites": True,
-        "retries": 5,
-        "fragment_retries": 10,
-    }
+    opts = {"format": VIDEO_FMT, "merge_output_format": "mp4", "outtmpl": str(out_dir / f"{stem}.%(ext)s")}
     if section:
         from yt_dlp.utils import download_range_func
         opts["download_ranges"] = download_range_func(None, [section])
         opts["force_keyframes_at_cuts"] = True
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
-    files = sorted(out_dir.glob("source.*"), key=lambda p: p.stat().st_size, reverse=True)
-    if not files:
-        raise RuntimeError("download produced no file")
-    return files[0]
+    _ydl_download(url, opts)
+    return _newest(out_dir, stem)
 
 
+def download_audio(url: str, out_dir: Path) -> Path:
+    """Audio only (much smaller than video): used to find the hot spots in long VODs."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _ydl_download(url, {"format": "ba[abr<=96]/ba/worstaudio/b", "outtmpl": str(out_dir / "audio.%(ext)s")})
+    return _newest(out_dir, "audio")
+
+
+# ------------------------------------------------------------------ transcription
 _model = None
 
 
-def transcribe(video: Path, model_name: str = "small", device: str = "auto") -> list[dict]:
-    """Returns segments: [{start, end, text, words:[{start,end,word}]}]. Cached next to the video."""
-    cache = video.with_suffix(".transcript.json")
-    if cache.exists():
-        return json.loads(cache.read_text(encoding="utf-8"))
+def _whisper(cfg):
     global _model
     if _model is None:
         from faster_whisper import WhisperModel
-        compute = "int8" if device in ("cpu", "auto") else "float16"
-        _model = WhisperModel(model_name, device=device, compute_type=compute)
-    segments, _info = _model.transcribe(str(video), word_timestamps=True, vad_filter=True)
+        device = cfg["whisper"].get("device", "auto")
+        _model = WhisperModel(cfg["whisper"]["model"], device=device,
+                              compute_type="float16" if device == "cuda" else "int8")
+    return _model
+
+
+def transcribe(cfg, media_file: Path, start: float = 0.0, end: float | None = None) -> list[dict]:
+    """Segments [{start,end,text,words:[{start,end,word}]}] in the FILE's timeline.
+    With start/end, only that range is transcribed (cached per range)."""
+    tag = f".{int(start)}-{int(end)}" if end else ""
+    cache = media_file.with_name(media_file.stem + tag + ".transcript.json")
+    if cache.exists():
+        return json.loads(cache.read_text(encoding="utf-8"))
+    src = media_file
+    if end is not None:
+        src = media_file.with_name(media_file.stem + tag + ".wav")
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-t", f"{end - start:.2f}",
+                        "-i", str(media_file), "-ac", "1", "-ar", "16000", str(src)], check=True)
+    segments, _ = _whisper(cfg).transcribe(str(src), word_timestamps=True, vad_filter=True)
     out = []
     for s in segments:
-        out.append({
-            "start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip(),
-            "words": [{"start": round(w.start, 2), "end": round(w.end, 2), "word": w.word}
-                      for w in (s.words or [])],
-        })
+        out.append({"start": round(s.start + start, 2), "end": round(s.end + start, 2), "text": s.text.strip(),
+                    "words": [{"start": round(w.start + start, 2), "end": round(w.end + start, 2), "word": w.word}
+                              for w in (s.words or [])]})
+    if src != media_file:
+        src.unlink(missing_ok=True)
     cache.write_text(json.dumps(out), encoding="utf-8")
     return out
 
 
-def transcript_for_prompt(segments: list[dict], offset: float = 0.0) -> str:
+def transcript_text(segments: list[dict], heat_at=None) -> str:
     lines = []
     for s in segments:
-        t = s["start"] + offset
-        lines.append(f"[{t:.1f}] {s['text']}")
+        mark = ""
+        if heat_at:
+            h = heat_at(s["start"])
+            mark = " 🔥🔥" if h >= 6 else " 🔥" if h >= 3 else ""
+        lines.append(f"[{s['start']:.1f}]{mark} {s['text']}")
     return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ audio loudness
+def loudness_per_second(media_file: Path) -> list[float]:
+    """RMS loudness (dB) for every second of the file. Streams through ffmpeg, so
+    an 80-hour VOD works without loading it all into memory."""
+    import numpy as np
+    proc = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-i", str(media_file), "-ac", "1", "-ar", "8000",
+                             "-f", "s16le", "-"], stdout=subprocess.PIPE)
+    out = []
+    chunk = 8000 * 2 * 60  # one minute of samples
+    while True:
+        buf = proc.stdout.read(chunk)
+        if not buf:
+            break
+        a = np.frombuffer(buf[: len(buf) // 2 * 2], dtype=np.int16).astype(np.float32)
+        n = len(a) // 8000
+        if n == 0:
+            continue
+        sec = a[: n * 8000].reshape(n, 8000)
+        rms = np.sqrt((sec ** 2).mean(axis=1)) + 1e-3
+        out.extend((20 * np.log10(rms / 32768)).round(2).tolist())
+    proc.wait()
+    return out
+
+
+def duration_of(media_file: Path) -> float:
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json",
+                        str(media_file)], capture_output=True, text=True, check=True)
+    return float(json.loads(r.stdout)["format"]["duration"])

@@ -1,83 +1,86 @@
 """TikTok Content Posting API.
 
-mode: draft  -> uploads to your TikTok inbox (scope video.upload); you get a notification
-                in the TikTok app and tap to post. Works before TikTok audits the app.
-mode: direct -> posts directly (scope video.publish). Until TikTok audits your app,
-                direct posts are forced to private ("SELF_ONLY").
-
-One-time setup: python -m clipper auth-tiktok
-Needs env vars TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET from developers.tiktok.com.
+mode draft  -> video lands in your TikTok inbox/drafts (scope video.upload); tap to post.
+mode direct -> posts straight to the profile (scope video.publish). Until TikTok audits
+               your developer app, direct posts are forced to private.
+App keys: TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET (dashboard > Accounts, or env vars).
 """
 from __future__ import annotations
 
 import json
 import math
-import os
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 
-from ..config import ROOT
+from . import app_secret
 
 API = "https://open.tiktokapis.com/v2"
 
 
-def _token_path(cfg) -> Path:
-    return ROOT / cfg["posting"]["tiktok_api"]["token_file"]
+def _tc(cfg):
+    return cfg["posting"]["tiktok"]
+
+
+def _token_file(cfg) -> Path:
+    return cfg.secret(_tc(cfg)["token_file"])
 
 
 def _save(cfg, tok: dict):
     tok["obtained_at"] = int(time.time())
-    p = _token_path(cfg)
+    p = _token_file(cfg)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(tok), encoding="utf-8")
 
 
-def access_token(cfg) -> str:
-    p = _token_path(cfg)
-    if not p.exists():
-        raise RuntimeError("TikTok not authorized: run  python -m clipper auth-tiktok")
-    tok = json.loads(p.read_text(encoding="utf-8"))
-    if time.time() > tok["obtained_at"] + tok.get("expires_in", 0) - 300:
-        r = requests.post(f"{API}/oauth/token/", data={
-            "client_key": os.environ["TIKTOK_CLIENT_KEY"],
-            "client_secret": os.environ["TIKTOK_CLIENT_SECRET"],
-            "grant_type": "refresh_token",
-            "refresh_token": tok["refresh_token"],
-        }, timeout=30)
-        r.raise_for_status()
-        tok = r.json()
-        if "access_token" not in tok:
-            raise RuntimeError(f"TikTok token refresh failed: {tok}")
-        _save(cfg, tok)
-    return tok["access_token"]
+def auth_url(cfg) -> str:
+    scope = "video.upload" if _tc(cfg).get("mode", "draft") == "draft" else "video.publish"
+    scope += ",user.info.basic,video.list"
+    return (f"https://www.tiktok.com/v2/auth/authorize/?client_key={app_secret('TIKTOK_CLIENT_KEY')}"
+            f"&scope={scope}&response_type=code&redirect_uri={quote(_tc(cfg)['redirect_uri'], safe='')}"
+            f"&state=clipper")
 
 
-def authorize_interactive(cfg):
-    key = os.environ["TIKTOK_CLIENT_KEY"]
-    redirect = os.environ.get("TIKTOK_REDIRECT_URI") or input("Redirect URI registered in your TikTok app: ").strip()
-    scope = "video.upload" if cfg["posting"]["tiktok_api"].get("mode", "draft") == "draft" else "video.publish"
-    print("\nOpen this URL on the computer, approve, then copy the `code` value from the address bar:\n")
-    print(f"https://www.tiktok.com/v2/auth/authorize/?client_key={key}&scope={scope}"
-          f"&response_type=code&redirect_uri={requests.utils.quote(redirect, safe='')}&state=clipper\n")
-    code = requests.utils.unquote(input("code: ").strip())
-    r = requests.post(f"{API}/oauth/token/", data={
-        "client_key": key, "client_secret": os.environ["TIKTOK_CLIENT_SECRET"],
-        "code": code, "grant_type": "authorization_code", "redirect_uri": redirect}, timeout=30)
+def exchange_code(cfg, code: str) -> None:
+    code = requests.utils.unquote(code.strip())
+    if "code=" in code:  # user pasted the whole redirect URL
+        code = code.split("code=")[1].split("&")[0]
+    r = requests.post(f"{API}/oauth/token/", timeout=30, data={
+        "client_key": app_secret("TIKTOK_CLIENT_KEY"), "client_secret": app_secret("TIKTOK_CLIENT_SECRET"),
+        "code": code, "grant_type": "authorization_code", "redirect_uri": _tc(cfg)["redirect_uri"]})
     tok = r.json()
     if "access_token" not in tok:
-        raise SystemExit(f"failed: {tok}")
+        raise RuntimeError(f"TikTok sign-in failed: {tok}")
     _save(cfg, tok)
-    print("TikTok authorized.")
+
+
+def access_token(cfg) -> str:
+    p = _token_file(cfg)
+    if not p.exists():
+        raise RuntimeError("TikTok not connected")
+    tok = json.loads(p.read_text(encoding="utf-8"))
+    if time.time() > tok["obtained_at"] + tok.get("expires_in", 0) - 300:
+        r = requests.post(f"{API}/oauth/token/", timeout=30, data={
+            "client_key": app_secret("TIKTOK_CLIENT_KEY"), "client_secret": app_secret("TIKTOK_CLIENT_SECRET"),
+            "grant_type": "refresh_token", "refresh_token": tok["refresh_token"]})
+        new = r.json()
+        if "access_token" not in new:
+            raise RuntimeError(f"TikTok token refresh failed (reconnect the account): {new}")
+        _save(cfg, new)
+        tok = new
+    return tok["access_token"]
 
 
 class TikTokPoster:
     name = "tiktok"
-    counts_as_post = True
+
+    def connected(self, cfg) -> bool:
+        return _token_file(cfg).exists()
 
     def post(self, cfg, clip) -> str:
-        mode = cfg["posting"]["tiktok_api"].get("mode", "draft")
+        mode = _tc(cfg).get("mode", "draft")
         path = Path(clip["file"])
         size = path.stat().st_size
         chunk = size if size < 5 * 1024 * 1024 else 10 * 1024 * 1024
@@ -88,8 +91,9 @@ class TikTokPoster:
             url, body = f"{API}/post/publish/inbox/video/init/", {"source_info": source}
         else:
             url = f"{API}/post/publish/video/init/"
-            body = {"post_info": {"title": clip["tiktok_caption"][:2200], "privacy_level": "SELF_ONLY",
-                                  "disable_comment": False}, "source_info": source}
+            body = {"post_info": {"title": (clip["tiktok_caption"] or "")[:2200],
+                                  "privacy_level": _tc(cfg).get("privacy_level", "SELF_ONLY")},
+                    "source_info": source}
         r = requests.post(url, headers=headers, json=body, timeout=60)
         data = r.json()
         if r.status_code != 200 or data.get("error", {}).get("code") not in (None, "ok"):
@@ -107,3 +111,21 @@ class TikTokPoster:
                 if up.status_code not in (200, 201, 206):
                     raise RuntimeError(f"TikTok upload chunk {i} failed: {up.status_code} {up.text[:300]}")
         return publish_id
+
+
+def views(cfg, publish_ids: list[str]) -> dict[str, int]:
+    """publish_id -> views, for posts that went public (needs video.list scope)."""
+    out = {}
+    headers = {"Authorization": f"Bearer {access_token(cfg)}", "Content-Type": "application/json; charset=UTF-8"}
+    vid_for = {}
+    for pid in publish_ids:
+        r = requests.post(f"{API}/post/publish/status/fetch/", headers=headers, json={"publish_id": pid}, timeout=30)
+        ids = (r.json().get("data") or {}).get("publicaly_available_post_id") or []
+        if ids:
+            vid_for[str(ids[0])] = pid
+    if vid_for:
+        r = requests.post(f"{API}/video/query/?fields=id,view_count", headers=headers, timeout=30,
+                          json={"filters": {"video_ids": list(vid_for)[:20]}})
+        for v in (r.json().get("data") or {}).get("videos", []):
+            out[vid_for[str(v["id"])]] = int(v.get("view_count") or 0)
+    return out

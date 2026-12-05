@@ -1,5 +1,4 @@
-"""Asks Claude for the best moments in a transcript and writes each clip's
-hook, title, description and hashtags in the same call."""
+"""Claude picks the best moments and writes the post text for each one."""
 from __future__ import annotations
 
 import logging
@@ -10,82 +9,110 @@ from pydantic import BaseModel, Field
 log = logging.getLogger("picker")
 
 
+class Part(BaseModel):
+    start: float = Field(description="seconds, from the transcript timestamps")
+    end: float = Field(description="seconds")
+
+
 class Moment(BaseModel):
-    start: float = Field(description="clip start, seconds, taken from the transcript timestamps")
-    end: float = Field(description="clip end, seconds")
+    parts: list[Part] = Field(description="1 part normally. 2-3 parts ONLY when the story truly needs "
+                                          "more than one Short; parts are consecutive and each part "
+                                          "ends on a cliffhanger")
     score: int = Field(description="1-10: would a stranger scrolling stop and watch to the end")
-    is_gta6: bool = Field(description="true if this moment is GTA 6 gameplay or about GTA 6")
+    is_gta6: bool = Field(description="GTA 6 gameplay or about GTA 6")
     why: str = Field(description="one short line: what happens")
-    hook: str = Field(description="on-screen hook text, max 6 words, per the rules")
-    yt_title: str = Field(description="YouTube Shorts title, under 70 chars, credits creator")
+    hook: str = Field(description="on-screen hook text, max 6 words")
+    yt_title: str = Field(description="YouTube Shorts title, under 70 chars, names the creator")
     description: str = Field(description="1-2 casual lines, no hashtags, no credit line")
-    hashtags: list[str] = Field(description="3-5 hashtags, each starting with #")
-    tiktok_caption: str = Field(description="TikTok caption incl. hashtags, under 150 chars")
+    hashtags: list[str] = Field(description="3-5 hashtags starting with #")
+    tiktok_caption: str = Field(description="TikTok caption with hashtags, under 150 chars")
+    ig_caption: str = Field(description="Instagram Reels caption with hashtags, under 200 chars")
 
 
 class Picks(BaseModel):
     moments: list[Moment]
 
 
-SYSTEM = """You pick short-form clips from gaming videos and streams for a GTA 6 clip channel
-and write the post text for each one. Follow the format rules exactly. You will be given a
-timestamped transcript ([seconds] text). Choose only genuinely great moments: it is normal
-and good to return zero or one moment for a boring video. Timestamps you return must line up
-with the transcript so the clip starts right before the setup and ends just after the payoff.
-Write post text like a real person in the GTA/streamer clip niche: short, casual, lowercase is
-fine, no corporate or AI-sounding phrasing.
+class PostText(BaseModel):
+    hook: str
+    yt_title: str
+    description: str
+    hashtags: list[str]
+    tiktok_caption: str
+    ig_caption: str
+
+
+SYSTEM = """You pick short-form clips from gaming videos and live streams and write the post
+text for each one. Follow the rules below exactly. The transcript is "[seconds] text"; lines
+marked 🔥 / 🔥🔥 are where chat exploded, people laughed/screamed, or viewers commented that
+timestamp: strong hints, but only pick a moment if it is actually good. Returning zero moments
+for a boring video is correct. Clip boundaries must line up with transcript timestamps: start
+right before the setup, end just after the payoff.
+Post text must sound like a real person in the clip niche: short, casual, lowercase is fine,
+no corporate or AI-sounding phrasing.
 
 FORMAT RULES:
-{rules}"""
+{rules}
+
+WHAT HAS BEEN WORKING (learned from research and our own posts' results):
+{learned}"""
 
 
-def pick_moments(cfg, *, creator: str, credit: str, title: str, transcript: str,
-                 duration: float, hint: str | None, trend_titles: list[str]) -> list[Moment]:
-    c = cfg["clips"]
-    parts = [
-        f"Creator: {creator} (credit as {credit})",
-        f"Video title: {title}",
-        f"Video length: {duration:.0f} s",
-        f"Return at most {c['max_clips_per_video']} moments, each {c['min_seconds']}-{c['max_seconds']} s long.",
-    ]
-    if hint:
-        parts.append("A popular clipping channel just posted a Short of a moment in this section titled "
-                     f"\"{hint}\". Find that moment (and only add others if they're just as strong).")
-    if trend_titles:
-        parts.append("Recent titles from clipping channels for this creator (shows what's hot; "
-                     "do NOT copy them):\n- " + "\n- ".join(trend_titles[:15]))
-    parts.append("TRANSCRIPT:\n" + transcript)
+def _client():
+    return anthropic.Anthropic()
 
-    client = anthropic.Anthropic()
-    try:
-        resp = client.beta.messages.parse(
-            model=cfg["claude"]["model"],
-            max_tokens=16000,
-            system=SYSTEM.format(rules=cfg.format_rules()),
-            messages=[{"role": "user", "content": "\n\n".join(parts)}],
-            output_format=Picks,
-            output_config={"effort": cfg["claude"].get("effort", "medium")},
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-        )
-    except anthropic.BadRequestError as e:
-        # e.g. transcript too long; caller marks the video failed
-        raise RuntimeError(f"Claude rejected request: {e}") from e
+
+def _parse(cfg, system: str, user: str, schema):
+    resp = _client().beta.messages.parse(
+        model=cfg["claude"]["model"], max_tokens=16000, system=system,
+        messages=[{"role": "user", "content": user}], output_format=schema,
+        output_config={"effort": cfg["claude"].get("effort", "medium")},
+        betas=["server-side-fallback-2026-07-01"], fallbacks="default")
     if resp.stop_reason == "refusal" or resp.parsed_output is None:
         log.warning("no usable output (stop_reason=%s)", resp.stop_reason)
-        return []
+        return None
+    return resp.parsed_output
 
-    out = []
-    for m in resp.parsed_output.moments:
-        m.start = max(0.0, m.start)
-        m.end = min(duration, m.end)
-        length = m.end - m.start
-        if length < c["min_seconds"] - 5:
-            continue
-        if length > c["max_seconds"]:
-            m.end = m.start + c["max_seconds"]
-        if m.score < c["min_score"]:
-            continue
-        out.append(m)
-    out.sort(key=lambda m: m.start)  # post in chronological order
-    return out[: c["max_clips_per_video"]]
+
+def system_prompt(cfg) -> str:
+    return SYSTEM.format(rules=cfg.format_rules(), learned=cfg.learned_rules() or "(nothing yet)")
+
+
+def pick_moments(cfg, *, creator: str, title: str, transcript: str, duration: float,
+                 hint: str | None = None, trend_titles: list[str] | None = None,
+                 max_clips: int | None = None) -> list[Moment]:
+    c = cfg["clips"]
+    max_clips = max_clips or c["max_clips_per_video"]
+    lines = [f"Creator: {creator}", f"Title: {title}", f"Length: {duration:.0f} s",
+             f"Return at most {max_clips} moments. Each part {c['min_seconds']}-{c['max_seconds']} s, "
+             f"at most {c['max_parts']} parts per moment."]
+    if hint:
+        lines.append(f'A popular clip channel just posted this moment, titled "{hint}". Find it.')
+    if trend_titles:
+        lines.append("Recent clip-channel titles for this creator (what's hot; don't copy):\n- "
+                     + "\n- ".join(trend_titles[:15]))
+    lines.append("TRANSCRIPT:\n" + transcript)
+    out = _parse(cfg, system_prompt(cfg), "\n\n".join(lines), Picks)
+    if not out:
+        return []
+    good = []
+    for m in out.moments:
+        parts = []
+        for p in m.parts[: c["max_parts"]]:
+            p.start, p.end = max(0.0, p.start), min(duration, p.end)
+            if p.end - p.start > c["max_seconds"]:
+                p.end = p.start + c["max_seconds"]
+            if p.end - p.start >= c["min_seconds"] - 5:
+                parts.append(p)
+        if parts and m.score >= c["min_score"]:
+            m.parts = parts
+            good.append(m)
+    good.sort(key=lambda m: m.parts[0].start)
+    return good[:max_clips]
+
+
+def write_post_text(cfg, *, creator: str, title: str, transcript: str = "") -> PostText | None:
+    """For fast clips: just the caption/title/hashtags, no moment picking."""
+    user = (f"Write the post text for this clip. Creator: {creator}. Original clip title: \"{title}\".\n"
+            f"What's said in it:\n{transcript[:4000] or '(no transcript)'}")
+    return _parse(cfg, system_prompt(cfg), user, PostText)

@@ -1,85 +1,102 @@
-# GTA 6 Auto-Clipper
+# Auto-Clipper
 
-Watches creators' YouTube channels, cuts the best 25–59 s moments into vertical Shorts with big
-captions and a hook title, writes a casual caption and hashtags for each one, and posts on a
-date-based schedule. It runs unattended, sends phone alerts and a daily summary, and restarts
-itself after a crash or reboot.
+Follow YouTubers and streamers. When they upload a video or finish a stream, the program
+finds the best moments, edits them into vertical clips with captions, and posts the
+strongest ones to YouTube Shorts, TikTok and Instagram Reels. New accounts start slow
+and build up.
+
+Everything is controlled from a **local dashboard** at http://localhost:8765:
+
+| Tab | What it's for |
+|---|---|
+| **Clips** | every edited clip it made: watch it, approve, reject, post now, edit captions |
+| **Fast clips** | the streamers' own Twitch/Kick clips, made vertical and posted with no other editing |
+| **Follow** | paste a YouTube / Twitch / Kick link → Follow |
+| **Queue & schedule** | what's being processed, the ramp-up step, what was (or would be) posted |
+| **Accounts** | connect YouTube, TikTok, Instagram; switch between Preview and Live |
+| **Logs** | what it's doing right now |
+
+## How it works
 
 ```
-RSS poll (every 2–10 min) → yt-dlp download → Whisper transcript → Claude picks moments + writes captions
-  → ffmpeg 9:16 render with captions → queue → paced posting (YouTube API / TikTok drafts / outbox folder)
+follow list ─┬─ YouTube uploads (RSS, every few min)
+             ├─ Twitch / Kick VODs (once the stream has ENDED)
+             ├─ Twitch / Kick clips (most-viewed of the last 24 h)  ── fast path: vertical, caption, done
+             └─ clip channels (their Shorts point at the hot moment of the original video)
+
+edit path:  hot-spot map ── chat spikes, laugh/hype words, "clip that", loud reactions,
+                            YouTube comments with timestamps ("12:34 💀")
+            → Whisper transcript (whole video, or only the hot spots of a long VOD)
+            → Claude picks moments (single or multi-part) + writes hook, titles, captions, hashtags
+            → ffmpeg: 9:16, word-by-word highlighted captions, hook title, PART 1/2 badge,
+              "part 2 on my page", progress bar
+scheduler:  ramp 2/day → 5/day → 10/day → 20/day, only moving up while views per post hold up.
+            Each slot posts the strongest clip waiting; part 2 follows part 1 after 20–45 min.
+posting:    official APIs for YouTube, TikTok (drafts until TikTok approves direct posting)
+            and Instagram Reels
+learning:   pulls your posts' views → Claude writes "what's working" into learned_rules.md
+            weekly, plus weekly research on top Shorts in the niche. Every new clip uses it.
 ```
 
-## Setup at 2:30 (about 45 minutes)
+A 40–80 hour VOD works: it downloads the **audio only**, finds the hot spots from chat
+and loudness, transcribes only those, then downloads only the minutes of video it needs.
 
-1. **Install:** Python 3.11+, ffmpeg (Windows: `winget install ffmpeg`), Git. Then:
+## Install (Windows)
+
+1. Install **Python 3.11+** (tick "Add to PATH"), **ffmpeg** (`winget install ffmpeg`) and **Git**.
+2. In a terminal:
    ```
    git clone https://github.com/mpm123/claude && cd claude
    git checkout claude/gta6-auto-clipper-as55qj
    python -m pip install -r requirements.txt
    ```
-2. **Claude API key:** create one at console.anthropic.com, then `setx ANTHROPIC_API_KEY "sk-ant-..."`
-   (Windows) and open a new terminal.
-3. **YouTube upload access** (Google Cloud console, signed in as the channel owner):
-   - Create a project, enable **YouTube Data API v3**.
-   - OAuth consent screen: External, add yourself as a **test user**.
-   - Credentials → OAuth client ID → **Desktop app** → download JSON to `secrets/youtube_client_secret.json`.
-   - Run `python -m clipper auth-youtube` and sign in as the channel.
-   - ⚠️ Google locks uploads from unverified apps to **private**. Apply for the API audit
-     (the form is linked from the YouTube API docs) as soon as possible. Until it passes, either flip
-     videos to public from the YouTube Studio phone app, or post from the outbox folder (step 5).
-4. **Phone alerts:** install the **ntfy** app, subscribe to a long random topic name, and put the
-   same name in `config.yaml` → `alerts.ntfy_topic`.
-5. **Outbox:** every clip is also copied to `data/outbox/` with a `.txt` holding the title,
-   description and TikTok caption. Point Google Drive or OneDrive at that folder to post from your phone.
-6. **Clip channels:** `python -m clipper discover`, then add the real clip channels to
-   `config.yaml` under each streamer as `mode: signal, poll_minutes: 2.5`.
-7. **Test run (do this before leaving):**
-   `python -m clipper test https://www.youtube.com/watch?v=<a recent Vanoss video>`
-   It should make clips and post one. Check `python -m clipper status`.
-8. **Run forever:** Windows: `powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1`
-   as Administrator (sets never-sleep and starts at logon with auto-restart), then turn on
-   automatic sign-in. Mac: `scripts/run_forever.sh` as a Login Item.
+3. Claude API key from console.anthropic.com: `setx ANTHROPIC_API_KEY "sk-ant-..."`, then open a new
+   terminal. Without a key, Fast clips still work (captions fall back to the clip's title), but
+   the edit path needs it.
+4. Try one link right away:
+   `python -m clipper test https://www.youtube.com/watch?v=...` (or a Twitch VOD / Twitch clip link)
+5. Start everything: `python -m clipper run`, then open **http://localhost:8765**.
 
-TikTok (optional): register an app at developers.tiktok.com with Content Posting API, set
-`TIKTOK_CLIENT_KEY` / `TIKTOK_CLIENT_SECRET`, run `python -m clipper auth-tiktok`, and set
-`posting.tiktok_api.enabled: true`. Clips land in your TikTok inbox as drafts (mode `draft`).
+It starts in **Preview mode**: it follows, clips, and runs the posting schedule for real,
+but uploads nothing. Look through the Clips tab, and when you like what you see,
+connect accounts (Accounts tab) and switch to **Live**.
+
+### Keep it running
+- Windows: run `scripts\install_windows.ps1` in an **Administrator** PowerShell. It stops sleep
+  and starts the clipper at logon, restarting it if it crashes.
+- Phone alerts: install the **ntfy** app, subscribe to a long random topic, and put that name in
+  `config.yaml` → `alerts.ntfy_topic`. You get alerts for crashes, failed uploads and account
+  warnings, plus a daily summary.
+
+## Connecting accounts (later)
+The Accounts tab walks through each one:
+- **YouTube**: Google Cloud project → YouTube Data API v3 → OAuth "Desktop app" client → paste the
+  JSON → Connect. Uploads stay private until Google audits your app (form in the API docs), and the
+  default quota is about 6 uploads a day. Ask Google for more once the account is growing.
+- **TikTok**: developers.tiktok.com app with Content Posting API. Clips go to your TikTok drafts
+  until TikTok approves your app for direct posting.
+- **Instagram**: switch the account to Creator, make a Meta developer app with the Instagram product,
+  paste the app id and secret, then sign in.
+
+Posting through these official APIs is allowed, which is why accounts don't get flagged as
+bots for using it. What gets accounts in trouble is reposting content without rights,
+duplicate uploads and spam volume. The ramp-up and "post only the strongest" rules handle
+the volume side.
+
+## Rights
+Only follow creators who allow clipping. Many run paid clip programs (Whop / Content Rewards,
+Clipping.com, their own Discords) that pay per 1,000 views, which pays far more than Shorts
+ad revenue, and joining one is your permission. Mark them "allowed" in the Follow tab;
+setting `require_clipping_permission: true` makes the bot skip everyone else.
+The Repost option only works for channels you mark as having given permission, and it
+never touches watermarks.
+
+## Files
+- `config.yaml`: settings (ramp, posting hours, clip lengths, signals, alerts)
+- `format_rules.md`: your clip and caption rules; `learned_rules.md`: written by the bot
+- `data/`: database, clips, logs, outbox (a copy of every posted clip and its captions)
+- `secrets/`: account tokens (never commit this)
 
 ## Commands
-| | |
-|---|---|
-| `python -m clipper run` | the main loop |
-| `python -m clipper status` | queue, clips and posts, and what's next |
-| `python -m clipper post-now` | post the next clip now, ignoring pacing |
-| `python -m clipper summary` | send the daily summary now |
-
-## How it decides
-- **Watch list:** `config.yaml` → `creators`. Priority 1 (the Vanoss crew) is processed first.
-- **Shorts / clip channels (`mode: signal`):** when a clip channel posts a Short, the program reads its
-  description for a link to the original video and timestamp. It then downloads only about 6 minutes
-  around that moment and cuts **its own** clip. If there's no link, the Short's title is still used as
-  a "what's hot" hint for the picker. The clipper's edit is never reposted (see "Design choices").
-- **Moments:** Claude reads the transcript and `format_rules.md`. It returns at most 3 moments per
-  video scored 7/10 or higher, and a boring video gives zero.
-- **Posting order:** finish the current video's clips in chronological order. Then GTA 6 content
-  first, then creator priority, then freshness.
-- **Pacing:** `schedule.phases` switches by date: warm-up on Nov 17, launch on Nov 19, then the
-  hype phase with no end date. Gaps are randomized. A daily cap applies, plus the YouTube quota
-  cap of about 6 uploads a day. Repeated upload errors double the gaps, and more errors pause
-  posting for 6 hours with an urgent alert.
-- **Logs:** `data/logs/clipper.log` and `errors.log`. State is kept in `data/clipper.db`, so nothing
-  is posted twice.
-
-## Design choices
-- **No re-uploading other clippers' Shorts, no cropping or blurring their watermarks.** That would be
-  reposting someone else's edit: Content ID or a manual claim, "reused content" demonetization, and
-  removing a watermark to hide the source is its own legal problem. Using clip channels as a
-  *pointer* to the original moment keeps the speed advantage and avoids all of that.
-- **Posting uses the official APIs, not browser automation.** Both platforms ban automated browser
-  posting and detect it, and a banned account in launch week would cost more than private-until-audit.
-  The outbox folder covers the gap.
-
-## Not built yet (later phases)
-- VOD sweep for long streams: videos over 4 h are parked as `vod_later`.
-- Twitch and Kick live detection, streamlink recording, chat-spike detection.
-- Facecam + gameplay stacked layout for streamers.
+`run` · `test <link>` · `follow <link>` · `status` · `research` · `learn` · `summary`
+(`python -m clipper <command>`)

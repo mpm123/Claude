@@ -1,8 +1,7 @@
-"""Loads config.yaml and exposes a few helpers."""
+"""Loads config.yaml."""
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -12,22 +11,10 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 
 
-@dataclass
-class Channel:
-    creator: str
-    credit: str
-    priority: int
-    handle: str
-    mode: str  # "videos" or "signal"
-    poll_minutes: float
-    channel_id: str | None = None
-
-
-@dataclass
 class Config:
-    raw: dict
-    path: Path
-    channels: list[Channel] = field(default_factory=list)
+    def __init__(self, raw: dict, path: Path):
+        self.raw = raw
+        self.path = path
 
     def __getitem__(self, key):
         return self.raw[key]
@@ -44,40 +31,33 @@ class Config:
 
     @property
     def work_dir(self) -> Path:
-        p = ROOT / self.raw["paths"]["work_dir"]
+        p = Path(self.raw["paths"]["work_dir"])
+        p = p if p.is_absolute() else ROOT / p
         p.mkdir(parents=True, exist_ok=True)
         return p
 
+    @property
+    def db_path(self) -> Path:
+        return self.work_dir / "clipper.db"
+
+    def _read(self, key: str) -> str:
+        p = ROOT / self.raw["paths"].get(key, "")
+        return p.read_text(encoding="utf-8") if p.is_file() else ""
+
     def format_rules(self) -> str:
-        return (ROOT / self.raw["paths"]["format_rules"]).read_text(encoding="utf-8")
+        return self._read("format_rules")
 
-    def creator(self, name: str) -> dict:
-        for c in self.raw["creators"]:
-            if c["name"] == name:
-                return c
-        raise KeyError(name)
+    def learned_rules(self) -> str:
+        return self._read("learned_rules")
 
-    def creator_allowed(self, name: str) -> bool:
-        if not self.raw.get("require_clipping_permission", False):
-            return True
-        return str(self.creator(name).get("clipping_allowed", "")).lower() == "yes"
+    def learned_rules_path(self) -> Path:
+        return ROOT / self.raw["paths"].get("learned_rules", "learned_rules.md")
+
+    def secret(self, rel: str) -> Path:
+        p = Path(rel)
+        return p if p.is_absolute() else ROOT / p
 
 
 def load(path: str | os.PathLike | None = None) -> Config:
     path = Path(path) if path else ROOT / "config.yaml"
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    cfg = Config(raw=raw, path=path)
-    for c in raw.get("creators", []):
-        for ch in c.get("channels") or []:
-            cfg.channels.append(
-                Channel(
-                    creator=c["name"],
-                    credit=c.get("credit", c["name"]),
-                    priority=int(c.get("priority", 2)),
-                    handle=ch.get("handle", ""),
-                    mode=ch.get("mode", "videos"),
-                    poll_minutes=float(ch.get("poll_minutes", 10)),
-                    channel_id=ch.get("channel_id"),
-                )
-            )
-    return cfg
+    return Config(yaml.safe_load(path.read_text(encoding="utf-8")), path)

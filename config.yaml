@@ -1,153 +1,116 @@
-# GTA 6 Auto-Clipper config. Times are in your local timezone (set below).
+# Auto-Clipper settings. Most day-to-day things (who you follow, connecting
+# accounts, approving clips) are done in the dashboard: python -m clipper run
+# then open http://localhost:8765
 timezone: America/New_York
 
 paths:
-  work_dir: data            # downloads, renders, database, logs live here
-  format_rules: format_rules.md
+  work_dir: data
+  format_rules: format_rules.md       # your rules (edit any time)
+  learned_rules: learned_rules.md     # written by the bot from research + your own results
+
+dashboard:
+  port: 8765
 
 claude:
   model: claude-opus-5-5
-  effort: medium            # low = cheaper, high = pickier moment selection
+  effort: medium
 
 whisper:
-  model: small              # tiny/base/small/medium; small is a good CPU default
-  device: auto              # auto / cpu / cuda
+  model: small            # tiny / base / small / medium. Bigger = better words, slower
+  device: auto            # auto / cpu / cuda (cuda if you have an NVIDIA card)
 
-# ---------------------------------------------------------------------------
-# Watch list. Only add creators who openly allow clipping or run a clip program.
-#   handle:     the @handle of the channel (the program looks up the channel ID)
-#   priority:   1 = Vanoss crew (first), 2 = streamers
-#   mode:       videos  -> download uploads and cut our own clips
-#               signal  -> clipping/Shorts channel: we follow its new Shorts, find
-#                          the ORIGINAL source video it links to, and cut our own
-#                          version of that moment from the source (fast path).
-#   poll_minutes: how often to check this channel
-#   credit:     how we credit the creator in titles/descriptions
-# ---------------------------------------------------------------------------
-creators:
-  - name: Vanoss Gaming
-    credit: "@VanossGaming"
-    priority: 1
-    clipping_allowed: unverified   # set to "yes" once you've confirmed
-    channels:
-      - {handle: "@VanossGaming", mode: videos, poll_minutes: 7}
-  - name: H2O Delirious
-    credit: "@H2ODelirious"
-    priority: 1
-    clipping_allowed: unverified
-    channels:
-      - {handle: "@H2ODelirious", mode: videos, poll_minutes: 7}
-  - name: Daithi De Nogla
-    credit: "@DaithiDeNogla"
-    priority: 1
-    clipping_allowed: unverified
-    channels:
-      - {handle: "@DaithiDeNogla", mode: videos, poll_minutes: 7}
-  - name: I AM WILDCAT
-    credit: "@IAMWILDCAT"
-    priority: 1
-    clipping_allowed: unverified
-    channels:
-      - {handle: "@IAMWILDCAT", mode: videos, poll_minutes: 7}
-  - name: Kai Cenat
-    credit: "@KaiCenat"
-    priority: 2
-    clipping_allowed: unverified
-    channels:
-      - {handle: "@KaiCenat", mode: videos, poll_minutes: 10}
-      - {handle: "@KaiCenatLive", mode: videos, poll_minutes: 10}
-      # Clip channels are added by: python -m clipper discover   (mode: signal, poll 2-3 min)
-  - name: Lacy
-    credit: "@Lacy"
-    priority: 2
-    clipping_allowed: unverified
-    channels: []
-  - name: Stable Ronaldo
-    credit: "@StableRonaldo"
-    priority: 2
-    clipping_allowed: unverified
-    channels: []
-  - name: Marlon
-    credit: "@Marlon"
-    priority: 2
-    clipping_allowed: unverified
-    channels: []
-  - name: Jynxzi
-    credit: "@Jynxzi"
-    priority: 2
-    clipping_allowed: unverified
-    channels: []
-
-# Only creators with clipping_allowed: yes get clipped. Flip this to false to
-# also process "unverified" ones (your call; copyright risk is yours).
-require_clipping_permission: false
-
-backfill_per_channel: 2     # on the first poll, also clip this many recent uploads
-max_video_age_days: 3       # ignore uploads older than this
-max_clip_age_days: 5        # unposted clips older than this are dropped
-keep_source_videos: false   # delete downloads after clipping (saves disk)
-
+# ---------------------------------------------------------------- clipping
 clips:
-  min_seconds: 25
-  max_seconds: 59           # stay under 60 so it's always a Short
-  max_clips_per_video: 3    # a 30-min video gives a few clips, not 30
-  min_score: 7              # Claude scores moments 1-10; below this is dropped
-  max_video_minutes: 240    # longer than this = VOD sweep (later phase)
-  layout: blur              # blur = zoomed gameplay over blurred fill; fill = full-height crop
+  min_seconds: 20
+  max_seconds: 59         # per part; a multi-part moment is split into parts
+  max_parts: 3
+  max_clips_per_video: 5
+  min_score: 7            # Claude rates 1-10; lower is thrown away
+  short_video_minutes: 45 # shorter: transcribe everything. longer (VODs): find hot spots first
+  vod_windows: 14         # how many hot spots to look at in a long VOD
+  layout: blur            # blur = zoomed gameplay on blurred background, fill = full crop
+  progress_bar: true
   gta6_keywords: ["gta 6", "gta vi", "gta6", "grand theft auto vi", "vice city", "leonida"]
 
-# ---------------------------------------------------------------------------
-# Posting schedule. Phases switch automatically by date. No end date: the last
-# phase keeps going forever.
-# ---------------------------------------------------------------------------
-schedule:
-  phases:
-    - name: warmup            # Nov 17-18: slow, irregular, still a decent amount
-      start: "2026-11-17"
-      posts_per_day: 6
-      min_gap_minutes: 45
-      jitter_minutes: 40      # random extra gap so times look natural
-      active_hours: [9, 23]   # only post between 9:00 and 23:00
-    - name: launch            # Nov 19: GTA 6 launch day
-      start: "2026-11-19"
-      posts_per_day: 20
-      min_gap_minutes: 15
-      jitter_minutes: 15
-      active_hours: [8, 24]
-    - name: hype              # Nov 20 onward, keeps running
-      start: "2026-11-20"
-      posts_per_day: 16
-      min_gap_minutes: 15
-      jitter_minutes: 20
-      active_hours: [8, 24]
-  # Safety: after this many upload errors in 6 hours, double the gaps; after
-  # twice as many, pause posting for 6 hours and alert.
+signals:
+  chat: true              # Twitch / YouTube chat replay spikes
+  comments: true          # YouTube comments that mention a timestamp ("12:34 lmao")
+  max_comments: 400
+  audio: true             # loud reactions / laughter spikes
+
+follow_defaults:
+  poll_minutes: 8
+  max_video_age_days: 3   # ignore uploads older than this
+  backfill: 1             # on a new follow, also clip this many recent uploads/VODs
+
+# Only creators marked "clipping allowed" in the dashboard get clipped when true.
+require_clipping_permission: false
+
+# ---------------------------------------------------------------- posting
+posting:
+  # preview = make clips and plan the schedule, but post nothing (no accounts needed).
+  # live    = actually post to every connected account.
+  mode: preview
+  require_approval: false   # true = only clips you approve in the dashboard get posted
+  max_clip_age_days: 4
+
+  # Ramp-up: new accounts start slow and build up. Each step lasts `days`;
+  # the last step keeps going. Starts counting on the first real post.
+  ramp:
+    - {days: 7, per_day: 2}
+    - {days: 7, per_day: 5}
+    - {days: 7, per_day: 10}
+    - {per_day: 20}
+  # Only move up a step if views per post held up (needs analytics). If views
+  # dropped by more than this fraction, stay on the current step.
+  ramp_requires_growth: true
+  ramp_max_drop: 0.25
+  active_hours: [9, 23]     # local time window for posting
+  min_gap_minutes: 25       # never closer than this
+  part_gap_minutes: [20, 45]  # gap between part 1 and part 2 of a multi-part clip
   error_slowdown_threshold: 3
 
-posting:
-  # Which posters to use. Each finished clip goes to every enabled poster.
-  youtube_api:
-    enabled: true
-    privacy: public           # unverified Google apps are forced to private; see README
+  youtube:
+    privacy: public
     client_secret_file: secrets/youtube_client_secret.json
     token_file: secrets/youtube_token.json
-    daily_upload_cap: 6       # default API quota is ~6 uploads/day (1600 units each)
-  tiktok_api:
-    enabled: false            # turn on after you register a TikTok developer app
-    mode: draft               # draft = lands in your TikTok inbox to post from phone
+    daily_upload_cap: 6     # default Google quota is about 6 uploads/day; request more later
+  tiktok:
+    mode: draft             # draft = lands in your TikTok inbox; direct = posts (private until audited)
     token_file: secrets/tiktok_token.json
-  outbox_folder:
-    enabled: true             # always copies video + caption.txt to data/outbox
-                              # (for posting by hand, or a poster agent, or a sync folder)
+    redirect_uri: https://localhost/callback
+  instagram:
+    token_file: secrets/instagram_token.json
+    api_host: graph.instagram.com   # Instagram API with Instagram Login
+    api_version: v23.0
+    redirect_uri: https://localhost/callback
+  outbox: true              # also copy every posted clip + caption to data/outbox
 
 alerts:
-  # ntfy.sh is the easiest phone push: install the ntfy app, subscribe to your topic.
-  ntfy_topic: ""              # e.g. "miles-clipper-<random words>"  (keep it unguessable)
+  ntfy_topic: ""            # phone push via the free ntfy app
   email:
     enabled: false
     smtp_host: smtp.gmail.com
     smtp_port: 587
-    username: ""              # your gmail address
-    to: ""                    # where alerts go (can be your carrier's SMS gateway)
-    # password comes from env var CLIPPER_SMTP_PASSWORD (a Gmail App Password)
+    username: ""
+    to: ""                  # password: env var CLIPPER_SMTP_PASSWORD
   daily_summary_hour: 22
+
+# Starting follow list (imported into the dashboard on first run only).
+seed_follows:
+  - {url: "https://www.youtube.com/@VanossGaming", name: "Vanoss Gaming", priority: 1}
+  - {url: "https://www.youtube.com/@H2ODelirious", name: "H2O Delirious", priority: 1}
+  - {url: "https://www.youtube.com/@DaithiDeNogla", name: "Daithi De Nogla", priority: 1}
+  - {url: "https://www.youtube.com/@IAMWILDCAT", name: "I AM WILDCAT", priority: 1}
+  - {url: "https://www.twitch.tv/kaicenat", name: "Kai Cenat", priority: 2}
+  - {url: "https://kick.com/lacy", name: "Lacy", priority: 2}
+  - {url: "https://www.twitch.tv/jynxzi", name: "Jynxzi", priority: 2}
+
+# Fast clips tab: the streamer's own Twitch/Kick clips (viewer-made with the Clip
+# button), made vertical with no other edits, posted quickly.
+fast_clips:
+  min_views: 300            # only clips at least this popular
+  max_age_hours: 24
+  max_per_poll: 3
+  max_per_creator_per_day: 6
+  captions: false           # true = also burn in word captions
