@@ -51,7 +51,7 @@ posting:
   # preview = make clips and plan the schedule, but post nothing (no accounts needed).
   # live    = actually post to every connected account.
   mode: preview
-  require_approval: false   # true = only clips you approve in the dashboard get posted
+  require_approval: true    # only clips you approve in the Review tab get posted (false = post the best automatically)
   max_clip_age_days: 4
 
   # Ramp-up: new accounts start slow and build up. Each step lasts `days`;

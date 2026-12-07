@@ -59,6 +59,12 @@ and loudness, transcribes only those, then downloads only the minutes of video i
    `python -m clipper test https://www.youtube.com/watch?v=...` (or a Twitch VOD / Twitch clip link)
 6. Start everything: `python -m clipper run`, then open **http://localhost:8765**.
 
+**Review tab (the daily routine):** every clip the bot makes lands in **Review**, the first tab.
+It's a TikTok-style feed of that day's clips: scroll through, watch, and press **Approve** (A) or
+**Discard** (D). Discard deletes the clip. Only approved clips get auto-posted
+(`posting.require_approval: true`), strongest first, following the ramp-up schedule. Multi-part clips
+are reviewed as one item (tap Part 1 / Part 2). Pick another day at the top to catch up.
+
 It starts in **Preview mode**: it follows, clips, and runs the posting schedule for real,
 but uploads nothing. Look through the Clips tab, and when you like what you see,
 connect accounts (Accounts tab) and switch to **Live**.

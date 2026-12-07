@@ -40,12 +40,15 @@ pre{background:#0b0d11;padding:12px;border-radius:8px;overflow:auto;max-height:7
 .filters a{margin-right:10px}h2{margin:6px 0 14px}.box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
 """
 
-TABS = [("clips", "Clips"), ("fast", "Fast clips"), ("follow", "Follow"), ("campaigns", "Campaigns"), ("queue", "Queue & schedule"),
+TABS = [("review", "Review"), ("clips", "Clips"), ("fast", "Fast clips"), ("follow", "Follow"), ("campaigns", "Campaigns"), ("queue", "Queue & schedule"),
         ("accounts", "Accounts"), ("logs", "Logs")]
 
 
 def page(tab: str, body: str, st: dict) -> str:
-    nav = "".join(f'<a class="{"on" if k == tab else ""}" href="/{k}">{v}</a>' for k, v in TABS)
+    def label(k, v):
+        n = st.get("to_review") if k == "review" else 0
+        return f"{v} ({n})" if n else v
+    nav = "".join(f'<a class="{"on" if k == tab else ""}" href="/{k}">{label(k, v)}</a>' for k, v in TABS)
     mode = (f'<span class="pill {"ok" if st["mode"] == "live" else "acc"}">{st["mode"].upper()}</span>'
             f'<span class="pill">{st["posted_today"]}/{st["per_day"]} today</span>'
             f'<span class="pill">{E(st["why"])}</span>')
@@ -281,6 +284,115 @@ def tab_logs(cfg) -> str:
     return f"<h2>Logs</h2><pre>{E(chr(10).join(reversed(lines)))}</pre>"
 
 
+# ------------------------------------------------------------------ review feed
+REVIEW_CSS = """
+.feed{height:calc(100vh - 150px);overflow-y:scroll;scroll-snap-type:y mandatory;border-radius:12px}
+.item{height:calc(100vh - 150px);scroll-snap-align:start;display:flex;gap:18px;justify-content:center;align-items:center;padding:10px 0}
+.item video{height:100%;width:auto;max-width:56vw;aspect-ratio:9/16}
+.side{width:340px;max-width:40vw;display:flex;flex-direction:column;gap:10px}
+.big{font-size:17px;padding:14px;border-radius:10px;width:100%}
+.item.done{opacity:.35}.item .stamp{font-size:22px;font-weight:800}
+.parts button{margin-right:6px}.parts button.on{background:var(--acc);color:#000}
+@media (max-width:760px){.item{flex-direction:column}.item video{height:62%;max-width:100%}.side{width:100%;max-width:100%}}
+"""
+
+
+def day_bounds(cfg, day: str) -> tuple[str, str]:
+    """Local calendar day -> UTC iso range matching clips.created_at."""
+    from datetime import datetime, timedelta, timezone
+    d = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=cfg.tz)
+    return (d.astimezone(timezone.utc).isoformat(timespec="seconds"),
+            (d + timedelta(days=1)).astimezone(timezone.utc).isoformat(timespec="seconds"))
+
+
+def to_review_count(db) -> int:
+    return db.one("SELECT COUNT(DISTINCT group_id) n FROM clips WHERE status='ready'")["n"]
+
+
+REVIEW_JS = """<script>
+const T=__TOKEN__, feed=document.querySelector('.feed'), items=[...document.querySelectorAll('.item')];
+let cur=items[0];
+const io=new IntersectionObserver(es=>es.forEach(e=>{const v=e.target.querySelector('video');
+  if(e.isIntersecting&&e.intersectionRatio>.6){cur=e.target;v.play().catch(()=>{});}else{v.pause();}}),{root:feed,threshold:[.6]});
+items.forEach(i=>io.observe(i));
+function next(i,d){const k=items.indexOf(i)+d;if(items[k])feed.scrollTo({top:items[k].offsetTop-feed.offsetTop,behavior:'smooth'});}
+async function act(i,a){if(!i||i.classList.contains('done'))return;
+  const r=await fetch('/clip/'+i.dataset.id+'/'+a,{method:'POST',headers:{'X-Fetch':'1','Content-Type':'application/x-www-form-urlencoded'},body:'t='+encodeURIComponent(T)});
+  if(!r.ok){alert('failed: '+r.status);return;}
+  i.classList.add('done');i.querySelector('.stamp').textContent=a=='approve'?'✅ Approved':'🗑 Discarded';
+  i.querySelector('video').pause();next(i,1);}
+document.querySelectorAll('[data-act]').forEach(b=>b.onclick=()=>act(b.closest('.item'),b.dataset.act));
+document.querySelectorAll('.parts button').forEach(b=>b.onclick=()=>{const it=b.closest('.item'),v=it.querySelector('video');
+  it.querySelectorAll('.parts button').forEach(x=>x.classList.remove('on'));b.classList.add('on');v.src=b.dataset.src;v.play();});
+document.addEventListener('keydown',e=>{if(/INPUT|TEXTAREA/.test(e.target.tagName)||!cur)return;const k=e.key.toLowerCase();
+  if(k=='a')act(cur,'approve');else if(k=='d')act(cur,'discard');
+  else if(k=='j'||k=='arrowdown'){e.preventDefault();next(cur,1);}else if(k=='k'||k=='arrowup'){e.preventDefault();next(cur,-1);}
+  else if(k==' '){e.preventDefault();const v=cur.querySelector('video');v.paused?v.play():v.pause();}});
+</script>"""
+
+
+def tab_review(cfg, db, q) -> str:
+    from datetime import timedelta
+    today = cfg.now().date()
+    day = q.get("day", [str(today)])[0]
+    show = q.get("s", ["todo"])[0]
+    lo, hi = day_bounds(cfg, day)
+    statuses = {"todo": ("ready",), "approved": ("approved",), "discarded": ("rejected",),
+                "posted": ("posted", "previewed")}.get(show, ("ready",))
+    groups = db.q(f"SELECT group_id, MIN(id) id FROM clips WHERE created_at>=? AND created_at<? AND status IN "
+                  f"({','.join('?' * len(statuses))}) GROUP BY group_id ORDER BY MAX(score) DESC, MIN(id)",
+                  lo, hi, *statuses)
+    days = []
+    for i in range(7):
+        d = str(today - timedelta(days=i))
+        a, b = day_bounds(cfg, d)
+        n = db.one("SELECT COUNT(DISTINCT group_id) n FROM clips WHERE status='ready' AND created_at>=? AND created_at<?",
+                   a, b)["n"]
+        name = "Today" if i == 0 else "Yesterday" if i == 1 else d[5:]
+        days.append(f'<a href="?day={d}&s={show}" style="{"font-weight:700" if d == day else ""}">{name}'
+                    f'{f" ({n})" if n else ""}</a>')
+    tabs = " ".join(f'<a href="?day={day}&s={k}" style="{"font-weight:700" if k == show else ""}">{v}</a>'
+                    for k, v in [("todo", "To review"), ("approved", "Approved"), ("discarded", "Discarded"),
+                                 ("posted", "Posted")])
+    warn = ""
+    if not cfg["posting"].get("require_approval"):
+        btn = form("/approval", "<input type=hidden name=on value=1><button class=p>Only post clips I approve</button>")
+        warn = (f'<div class=box style="border-color:var(--bad)">⚠️ Approval is <b>off</b>: clips you haven\'t '
+                f'reviewed can still auto-post. {btn}</div>')
+    head = (f"<style>{REVIEW_CSS}</style>{warn}<div class=filters>{' '.join(days)}</div>"
+            f"<div class=filters style='margin:6px 0 10px'>{tabs} <span class=m> · keys: A approve, D discard, "
+            f"↑/↓ or J/K move, space play/pause</span></div>")
+    if not groups:
+        return head + ("<p class=m>Nothing left to review for this day. 🎉</p>" if show == "todo"
+                       else "<p class=m>Nothing here.</p>")
+    items = []
+    for g in groups:
+        parts = db.q("SELECT * FROM clips WHERE group_id=? ORDER BY part", g["group_id"])
+        c = parts[0]
+        pbtn = ""
+        if len(parts) > 1:
+            pbtn = "<div class=parts>" + "".join(
+                f'<button class="{"on" if i == 0 else ""}" data-src="/media/{p["id"]}">Part {p["part"]}</button>'
+                for i, p in enumerate(parts)) + "</div>"
+        secs = sum(p["end"] - p["start"] for p in parts)
+        acts = ""
+        if show != "posted":
+            acts = (('<button class="big p" data-act=approve>✅ Approve (A)</button>' if show != "approved" else "")
+                    + ('<button class="big x" data-act=discard>🗑 Discard (D)</button>' if show != "discarded" else ""))
+        items.append(
+            f'<div class=item data-id="{c["id"]}"><video src="/media/{c["id"]}" poster="/thumb/{c["id"]}" '
+            f'preload=metadata playsinline loop controls></video><div class=side>'
+            f'<div class=stamp></div>{pbtn}'
+            f'<div class=t style="font-size:17px">{E(c["yt_title"] or "")}</div>'
+            f'<div class=m>{E(c["creator"])} · {c["mode"]} · score {c["score"]} · heat {c["heat"]} · {secs:.0f}s'
+            f'{f" · {len(parts)} parts" if len(parts) > 1 else ""}{" · GTA 6" if c["is_gta6"] else ""}</div>'
+            f'<div class=m>{E(c["why"] or "")}</div>'
+            f'<div class=m>TikTok: {E(c["tiktok_caption"] or "")}</div>'
+            f'<div class=m><a href="{E(c["source_url"] or "#")}" target=_blank>original ↗</a></div>'
+            f'{acts}</div></div>')
+    return head + f"<div class=feed>{''.join(items)}</div>" + REVIEW_JS.replace("__TOKEN__", json.dumps(TOKEN))
+
+
 # ------------------------------------------------------------------ server
 def make_handler(cfg):
     class H(BaseHTTPRequestHandler):
@@ -339,7 +451,7 @@ def make_handler(cfg):
             q = parse_qs(u.query)
             db = DB(cfg.db_path)
             parts = [p for p in u.path.split("/") if p]
-            tab = parts[0] if parts else "clips"
+            tab = parts[0] if parts else "review"
             try:
                 if tab in ("media", "thumb") and len(parts) == 2:
                     c = db.one("SELECT file, thumb FROM clips WHERE id=?", int(parts[1]))
@@ -351,7 +463,8 @@ def make_handler(cfg):
                     mod = __import__(f"clipper.posters.{parts[1]}", fromlist=["auth_url"])
                     return self._redirect(mod.auth_url(cfg))
                 st = scheduler.status(cfg, db)
-                body = {"clips": lambda: tab_clips(db, q), "fast": lambda: tab_clips(db, q, fast=True),
+                st["to_review"] = to_review_count(db)
+                body = {"review": lambda: tab_review(cfg, db, q), "clips": lambda: tab_clips(db, q), "fast": lambda: tab_clips(db, q, fast=True),
                         "follow": lambda: tab_follow(db), "campaigns": lambda: tab_campaigns(cfg, db), "queue": lambda: tab_queue(cfg, db),
                         "accounts": lambda: tab_accounts(cfg, db), "logs": lambda: tab_logs(cfg)}.get(tab)
                 if not body:
@@ -378,6 +491,8 @@ def make_handler(cfg):
             except Exception as e:  # noqa: BLE001
                 log.exception("dashboard action failed")
                 return self._send(400, f"<p>{E(str(e))}</p><p><a href='javascript:history.back()'>back</a></p>".encode())
+            if self.headers.get("X-Fetch"):
+                return self._send(204, b"", "text/plain")
             self._redirect(back)
 
         def _post(self, db, parts, data, back):
@@ -386,6 +501,14 @@ def make_handler(cfg):
                 if act in ("approve", "reject"):
                     db.x("UPDATE clips SET status=? WHERE group_id=(SELECT group_id FROM clips WHERE id=?)",
                          "approved" if act == "approve" else "rejected", cid)
+                elif act == "discard":  # reject the whole multi-part group and delete its files
+                    for c in db.q("SELECT file, thumb FROM clips WHERE group_id=(SELECT group_id FROM clips WHERE id=?)",
+                                  cid):
+                        for f in (c["file"], c["thumb"]):
+                            if f:
+                                Path(f).unlink(missing_ok=True)
+                    db.x("UPDATE clips SET status='rejected' WHERE group_id=(SELECT group_id FROM clips WHERE id=?)",
+                         cid)
                 elif act == "post":
                     threading.Thread(target=lambda: scheduler.post_now(cfg, DB(cfg.db_path), cid), daemon=True).start()
                 elif act == "edit":
@@ -417,6 +540,10 @@ def make_handler(cfg):
                     db.x("UPDATE follows SET clipping_allowed=1-clipping_allowed WHERE id=?", fid)
                 elif act == "delete":
                     db.x("DELETE FROM follows WHERE id=?", fid)
+            elif parts[0] == "approval":
+                cfg.raw["posting"]["require_approval"] = data.get("on") == "1"
+                db.kv_set("settings", {"mode": cfg["posting"]["mode"],
+                                       "require_approval": cfg.raw["posting"]["require_approval"]})
             elif parts[0] == "settings":
                 cfg.raw["posting"]["mode"] = "live" if data.get("mode") == "live" else "preview"
                 cfg.raw["posting"]["require_approval"] = data.get("approval") == "1"
