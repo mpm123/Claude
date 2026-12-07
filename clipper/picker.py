@@ -62,6 +62,28 @@ def _client():
     return anthropic.Anthropic()
 
 
+_avail: tuple[float, bool] = (0.0, False)
+
+
+def available(cfg) -> bool:
+    """Can we reach Claude? Cached for 10 minutes, so the edit path can wait instead of
+    downloading a long VOD only to fail at the picking step."""
+    import time
+    global _avail
+    if time.time() - _avail[0] < 600:
+        return _avail[1]
+    try:
+        _client().models.retrieve(cfg["claude"]["model"])
+        ok = True
+    except anthropic.APIConnectionError:
+        ok = True  # a network blip: let the normal retry logic handle it
+    except Exception as e:  # noqa: BLE001  (no credentials, bad key, ...)
+        log.warning("Claude unavailable, edited clips wait: %s", str(e)[:120])
+        ok = False
+    _avail = (time.time(), ok)
+    return ok
+
+
 def _parse(cfg, system: str, user: str, schema):
     resp = _client().beta.messages.parse(
         model=cfg["claude"]["model"], max_tokens=16000, system=system,

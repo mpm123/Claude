@@ -102,7 +102,7 @@ def candidates(cfg, db: DB) -> list:
     max_age = float(cfg["posting"].get("max_clip_age_days", 4))
     cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age)).isoformat(timespec="seconds")
     db.x("UPDATE clips SET status='expired' WHERE status IN ('ready','approved') AND created_at < ?", cutoff)
-    statuses = ("approved",) if cfg["posting"].get("require_approval") else ("ready", "approved")
+    statuses = ("approved",) if cfg["posting"].get("require_approval", True) else ("ready", "approved")
     rows = db.q(f"SELECT * FROM clips WHERE part=1 AND status IN ({','.join('?' * len(statuses))})", *statuses)
     now = datetime.now(timezone.utc)
     return sorted(rows, key=lambda c: -rank(c, now))
@@ -176,8 +176,12 @@ def publish(cfg, db: DB, clip) -> bool:
         return False
     camp = campaigns.rules(db.follow(clip["follow_id"])) if clip["follow_id"] else None
     allowed = campaigns.platforms(camp)
-    if allowed:
-        posters = [p for p in posters if p.name in allowed] or posters
+    if allowed:  # a campaign creator: only the platforms the campaign pays for
+        posters = [p for p in posters if p.name in allowed]
+        if not posters:
+            log.warning("#%s skipped: campaign pays only for %s and none of those is connected", clip["id"], allowed)
+            db.x("UPDATE clips SET status='failed' WHERE group_id=?", clip["group_id"])  # don't block the queue
+            return False
     any_ok = False
     for poster in posters:
         if poster.name == "youtube" and posted_today_on(db, now, "youtube") >= cfg["posting"]["youtube"].get("daily_upload_cap", 6):

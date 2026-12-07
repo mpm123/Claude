@@ -16,8 +16,8 @@ claude:
   effort: medium
 
 whisper:
-  model: small            # tiny / base / small / medium. Bigger = better words, slower
-  device: auto            # auto / cpu / cuda (cuda if you have an NVIDIA card)
+  model: large-v3         # best accuracy, fast on an NVIDIA GPU. Without a GPU use small (or base)
+  device: cuda            # cuda (NVIDIA card) / cpu / auto. Falls back to cpu by itself if CUDA fails
 
 # ---------------------------------------------------------------- clipping
 clips:
@@ -103,6 +103,8 @@ seed_follows:
   - {url: "https://www.youtube.com/@DaithiDeNogla", name: "Daithi De Nogla", priority: 1}
   - {url: "https://www.youtube.com/@IAMWILDCAT", name: "I AM WILDCAT", priority: 1}
   - {url: "https://www.twitch.tv/kaicenat", name: "Kai Cenat", priority: 2}
+  - {url: "https://www.youtube.com/@IShowSpeed", name: "IShowSpeed", priority: 2}
+  - {url: "https://www.twitch.tv/stableronaldo", name: "Stable Ronaldo", priority: 2}
   - {url: "https://kick.com/lacy", name: "Lacy", priority: 2}
   - {url: "https://www.twitch.tv/jynxzi", name: "Jynxzi", priority: 2}
 
@@ -113,4 +115,4 @@ fast_clips:
   max_age_hours: 24
   max_per_poll: 3
   max_per_creator_per_day: 6
-  captions: false           # true = also burn in word captions
+  captions: true            # burn in word-by-word captions (false = vertical reframe only)

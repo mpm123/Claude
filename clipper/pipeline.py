@@ -21,6 +21,10 @@ HINT_WINDOW = 180
 
 def process(cfg, db: DB, row) -> int:
     key = row["key"]
+    fast = row["platform"].endswith(("_clip", "_repost"))
+    if not fast and not picker.available(cfg):
+        db.set_video(key, "waiting", "needs the Claude API key (run: python -m clipper doctor)")
+        return 0
     db.x("UPDATE videos SET status='processing', attempts=attempts+1 WHERE key=?", key)
     try:
         info = media.probe(row["url"])
@@ -29,7 +33,7 @@ def process(cfg, db: DB, row) -> int:
         return 0
     work = cfg.work_dir / "work" / key.replace(":", "_")
     try:
-        if row["platform"].endswith(("_clip", "_repost")):
+        if fast:
             n = _fast(cfg, db, row, info, work)
         else:
             n = _edit(cfg, db, row, info, work)
@@ -90,9 +94,14 @@ def _fast(cfg, db, row, info, work: Path) -> int:
         db.set_video(row["key"], "skipped", "longer than 3 min")
         return 0
     title = row["title"] or info.get("title", "")
-    src = media.download_video(row["url"], work)
     fc = cfg.get("fast_clips", {}) or {}
     camp = _campaign(db, row)
+    if camp:
+        lo, hi = campaigns.length_limits(camp, cfg)
+        if duration and not lo <= duration <= hi:
+            db.set_video(row["key"], "skipped", f"{duration:.0f}s is outside the campaign's {lo:.0f}-{hi:.0f}s")
+            return 0
+    src = media.download_video(row["url"], work)
     burn = bool(fc.get("captions")) or bool(camp and camp.get("captions_required"))
     segments = []
     if burn or row["platform"] != "youtube_repost":

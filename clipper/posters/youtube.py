@@ -1,6 +1,6 @@
 """Uploads Shorts with the official YouTube Data API v3.
 
-One-time setup: python -m clipper auth-youtube   (opens a browser to sign in)
+One-time setup: dashboard > Accounts > paste the OAuth client JSON > Connect YouTube.
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def _creds(cfg, interactive: bool = False):
         token.parent.mkdir(parents=True, exist_ok=True)
         token.write_text(creds.to_json(), encoding="utf-8")
     if not creds or not creds.valid:
-        raise RuntimeError("YouTube not authorized: run  python -m clipper auth-youtube")
+        raise RuntimeError("YouTube not connected: dashboard > Accounts > Connect YouTube")
     return creds
 
 

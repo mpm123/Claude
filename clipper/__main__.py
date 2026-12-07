@@ -23,7 +23,7 @@ import threading
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import alerts, analytics, config, pipeline, scheduler, sources, web
+from . import alerts, analytics, config, picker, pipeline, scheduler, sources, web
 from .db import DB, utcnow
 
 log = logging.getLogger("clipper")
@@ -99,12 +99,15 @@ def every(db: DB, name: str, hours: float) -> bool:
 def background_jobs(cfg, db: DB):
     if every(db, "stats", 3):
         analytics.refresh_stats(cfg, db)
-    if every(db, "learn", 24 * 7):
+    # weekly jobs only "count" once they can really run (Claude reachable; 10+ posts with views)
+    if not picker.available(cfg):
+        pass
+    elif len(analytics.clip_views(db)) >= 10 and every(db, "learn", 24 * 7):
         try:
             analytics.learn_from_results(cfg, db)
         except Exception as e:  # noqa: BLE001
             log.warning("learning failed: %s", e)
-    if every(db, "research", 24 * 7):
+    if picker.available(cfg) and every(db, "research", 24 * 7):
         try:
             analytics.research(cfg, db)
         except Exception as e:  # noqa: BLE001
@@ -149,6 +152,10 @@ def run(cfg):
             scheduler.tick(cfg, db)
         except Exception as e:  # noqa: BLE001
             log.error("posting step failed: %s\n%s", e, traceback.format_exc())
+        try:
+            web.retry_deletes(db)  # discarded clips whose file was still open
+        except Exception as e:  # noqa: BLE001
+            log.warning("cleanup failed: %s", e)
         if not all(t.is_alive() for t in threads):
             raise RuntimeError("a worker thread died")
         STOP.wait(30)
@@ -172,7 +179,8 @@ def cmd_test(cfg, url: str):
         plat = "kick"
     else:
         plat = "youtube"
-    name = info.get("uploader") or info.get("channel") or "test"
+    # channel = the streamer; on Twitch/Kick clips "uploader" is the viewer who made the clip
+    name = info.get("channel") or info.get("uploader") or "test"
     fid = db.add_follow("test", name.lower(), url, name, priority=1, clipping_allowed=1)
     db.x("UPDATE follows SET active=0 WHERE id=?", fid)
     vid = str(info["id"]).lstrip("v") if plat == "twitch" else str(info["id"])

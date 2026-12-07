@@ -61,6 +61,175 @@ def form(action: str, inner: str, cls: str = "inline") -> str:
     return f'<form class="{cls}" method=post action="{action}"><input type=hidden name=t value="{TOKEN}">{inner}</form>'
 
 
+# ------------------------------------------------------------------ review
+REVIEW_CSS = """
+.rv-top{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.rv-days a{margin-right:8px;font-size:13px;text-decoration:none;color:var(--mute)}.rv-days a.on{color:var(--acc);font-weight:700}
+.feed{height:calc(100vh - 150px);overflow-y:scroll;scroll-snap-type:y mandatory;border-radius:12px;background:#000}
+.item{height:100%;scroll-snap-align:start;display:flex;gap:22px;justify-content:center;align-items:center;padding:14px}
+.item video{height:100%;width:auto;max-width:56vh;aspect-ratio:9/16;border-radius:12px;background:#111}
+.side{width:340px;max-height:100%;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+.side .t{font-size:16px}.big{display:flex;gap:10px;margin:12px 0}.big button{flex:1;padding:12px;font-size:15px}
+.item.done video{opacity:.45}.parts button.on{background:var(--acc);color:#000}
+.cap{white-space:pre-wrap;background:#0b0d11;border-radius:6px;padding:6px;margin-top:4px;font-size:12px}
+kbd{background:var(--line);border-radius:4px;padding:1px 6px;font-size:12px}
+@media (max-width:760px){.item{flex-direction:column;gap:10px}.item video{height:60%;max-width:100%}.side{width:100%}}
+"""
+REVIEW_JS = """
+const feed=document.querySelector('.feed');let unmuted=false;
+const items=[...document.querySelectorAll('.item')];
+function cur(){const top=feed.scrollTop;return items.reduce((b,it)=>Math.abs(it.offsetTop-feed.offsetTop-top)<Math.abs(b.offsetTop-feed.offsetTop-top)?it:b,items[0]);}
+const io=new IntersectionObserver(es=>es.forEach(e=>{const v=e.target.querySelector('video');
+  if(e.isIntersecting){v.muted=!unmuted;v.play().catch(()=>{});}else{v.pause();}}),{root:feed,threshold:.6});
+items.forEach(it=>io.observe(it));
+function go(d){const i=items.indexOf(cur())+d;if(items[i])feed.scrollTo({top:items[i].offsetTop-feed.offsetTop,behavior:'smooth'});}
+function showPart(btn,id){const it=btn.closest('.item'),v=it.querySelector('video');v.src='/media/'+id;v.poster='/thumb/'+id;
+  it.querySelectorAll('.parts button').forEach(b=>b.classList.toggle('on',b===btn));v.play().catch(()=>{});}
+function release(it){const v=it.querySelector('video');v.pause();v.removeAttribute('src');v.load();}
+async function act(it,a){if(!it||it.dataset.locked)return;
+  if(a==='discard')release(it);  // Windows can't delete a file the browser is still streaming
+  const r=await fetch('/clip/'+it.dataset.id+'/'+a,{method:'POST',headers:{'X-Fetch':'1','Content-Type':'application/x-www-form-urlencoded'},body:'t='+TOKEN});
+  if(!r.ok){alert('failed: '+await r.text());return;}
+  const st=it.querySelector('.st');st.textContent=a==='approve'?'approved':'discarded';st.className='pill st '+(a==='approve'?'ok':'bad');
+  it.classList.add('done');if(a==='discard'){it.dataset.locked=1;it.querySelectorAll('.big button,.parts button').forEach(b=>b.disabled=true);}
+  const n=document.getElementById('left');if(n&&it.dataset.wasPending){n.textContent=Math.max(0,+n.textContent-1);delete it.dataset.wasPending;}
+  go(1);}
+document.addEventListener('keydown',e=>{if(e.target.matches('input,textarea'))return;const k=e.key.toLowerCase();
+  if(k==='a'){act(cur(),'approve');}else if(k==='d'){act(cur(),'discard');}
+  else if(k==='arrowdown'||k==='j'){e.preventDefault();go(1);}else if(k==='arrowup'||k==='k'){e.preventDefault();go(-1);}
+  else if(k===' '){e.preventDefault();const v=cur().querySelector('video');v.paused?v.play():v.pause();}
+  else if(k==='m'){unmuted=!unmuted;cur().querySelector('video').muted=!unmuted;}});
+feed.addEventListener('click',e=>{if(e.target.tagName==='VIDEO'){unmuted=true;e.target.muted=false;}});
+feed.focus();
+"""
+REVIEW_FILTERS = {"pending": ("ready",), "approved": ("approved",), "discarded": ("rejected",),
+                  "posted": ("posted", "previewed"), "all": None}
+
+
+def _local_day(cfg, iso: str) -> str:
+    from datetime import datetime
+    return datetime.fromisoformat(iso).astimezone(cfg.tz).date().isoformat()
+
+
+def tab_review(cfg, db, q) -> str:
+    from datetime import datetime, timedelta, timezone
+    since = (datetime.now(timezone.utc) - timedelta(days=21)).isoformat(timespec="seconds")
+    groups = db.q("SELECT * FROM clips WHERE part=1 AND created_at>=? ORDER BY created_at", since)
+    by_day: dict[str, list] = {}
+    for c in groups:
+        by_day.setdefault(_local_day(cfg, c["created_at"]), []).append(c)
+    today = cfg.now().date().isoformat()
+    pending_days = [d for d, cs in by_day.items() if any(c["status"] == "ready" for c in cs)]
+    day = q.get("d", [None])[0] or (today if today in by_day else (pending_days[0] if pending_days else today))
+    flt = q.get("s", ["pending"])[0]
+    flt = flt if flt in REVIEW_FILTERS else "pending"
+
+    days_html = "".join(
+        f'<a class="{"on" if d == day else ""}" href="/review?d={d}&s={E(flt)}">'
+        f'{datetime.fromisoformat(d).strftime("%a %b %d")}'
+        f'{" (" + str(sum(c["status"] == "ready" for c in by_day[d])) + ")" if any(c["status"] == "ready" for c in by_day[d]) else ""}</a>'
+        for d in sorted(set(by_day) | {today}, reverse=True)[:14])
+    rows = by_day.get(day, [])
+    counts = {k: sum(1 for c in rows if v is None or c["status"] in v) for k, v in REVIEW_FILTERS.items()}
+    filt = " ".join(f'<a href="/review?d={day}&s={k}" style="{"font-weight:700;color:var(--acc)" if k == flt else ""}">'
+                    f'{k} {counts[k]}</a>' for k in REVIEW_FILTERS)
+    want = REVIEW_FILTERS[flt]
+    rows = [c for c in rows if want is None or c["status"] in want]
+    rows.sort(key=lambda c: -(c["score"] or 0))  # strongest first
+
+    items = []
+    for c in rows:
+        parts = db.q("SELECT id, part, status FROM clips WHERE group_id=? ORDER BY part", c["group_id"])
+        f = db.follow(c["follow_id"]) if c["follow_id"] else None
+        camp = campaigns.rules(f)
+        st = {"ready": "pending", "rejected": "discarded", "previewed": "posted (preview)"}.get(c["status"], c["status"])
+        st_cls = {"approved": "ok", "posted": "ok", "rejected": "bad", "failed": "bad"}.get(c["status"], "acc")
+        part_btns = ("<div class=parts style='margin:8px 0'>" + " ".join(
+            f'<button class="{"on" if p["part"] == 1 else ""}" onclick="showPart(this,{p["id"]})">Part {p["part"]}</button>'
+            for p in parts) + "</div>") if len(parts) > 1 else ""
+        locked = c["status"] in ("rejected", "posted", "previewed", "expired")
+        src = "" if c["status"] == "rejected" else f'src="/media/{c["id"]}" poster="/thumb/{c["id"]}"'
+        tags = " ".join(json.loads(c["hashtags"] or "[]"))
+        pills = ('<span class="pill acc">GTA 6</span>' if c["is_gta6"] else "") + (
+            f'<span class="pill ok">💰 {E(camp["name"])}</span>' if camp else "")
+        items.append(
+            f'<div class="item{" done" if locked else ""}" data-id="{c["id"]}"'
+            f'{" data-locked=1" if locked else ""}{" data-was-pending=1" if c["status"] == "ready" else ""}>'
+            f'<video {src} loop playsinline preload=metadata controls></video>'
+            f'<div class=side><div class=t>{E(c["yt_title"] or "")}</div>'
+            f'<div class=m>{E(c["creator"])} · {c["mode"]} · score {c["score"]} · heat {c["heat"]} · '
+            f'{c["end"] - c["start"]:.0f}s{" × " + str(len(parts)) + " parts" if len(parts) > 1 else ""}</div>'
+            f'<div style="margin:6px 0"><span class="pill st {st_cls}">{st}</span>{pills}</div>'
+            f'{part_btns}<div class=big><button class=p onclick="act(this.closest(\'.item\'),\'approve\')" '
+            f'{"disabled" if locked else ""}>Approve <kbd>A</kbd></button>'
+            f'<button class=x onclick="act(this.closest(\'.item\'),\'discard\')" {"disabled" if locked else ""}>'
+            f'Discard <kbd>D</kbd></button></div>'
+            f'<div class=m>{E(c["why"] or "")}</div>'
+            f'<div class=m style="margin-top:6px">TikTok</div><div class=cap>{E(c["tiktok_caption"] or "")}</div>'
+            f'<div class=m style="margin-top:6px">Instagram</div><div class=cap>{E(c["ig_caption"] or "")}</div>'
+            f'<div class=m style="margin-top:6px">{E(tags)}</div>'
+            f'<div class=m style="margin-top:6px"><a href="{E(c["source_url"] or "#")}" target=_blank>original ↗</a> · '
+            f'<a href="/{"fast" if c["mode"] != "edit" else "clips"}?s=all">edit captions</a></div></div></div>')
+    appr = cfg["posting"].get("require_approval", True)
+    note = "Only clips you approve get posted." if appr else ""
+    warn = "" if appr else (
+        "<div class=box style='border-color:var(--bad)'>⚠️ Approval is <b>off</b>: clips you haven't reviewed can "
+        "still auto-post. " + form("/approval", "<input type=hidden name=on value=1>"
+                                   "<button class=p>Only post clips I approve</button>") + "</div>")
+    head = (f"<style>{REVIEW_CSS}</style>{warn}<div class=rv-top><h2 style='margin:0'>Review</h2>"
+            f"<span class=m><b id=left>{counts['pending']}</b> to review · {filt}</span>"
+            f"<span class=m><kbd>A</kbd> approve · <kbd>D</kbd> discard (deletes it) · <kbd>↑</kbd><kbd>↓</kbd> move · "
+            f"<kbd>space</kbd> pause · <kbd>M</kbd> sound · {note}</span></div><div class=rv-days>{days_html}</div>")
+    if not items:
+        empty = {"pending": "Nothing left to review for this day. 🎉", "all": "No clips this day."}.get(
+            flt, f"No {flt} clips this day.")
+        return head + f"<div class=box style='margin-top:12px'>{empty}</div>"
+    return (head + f"<div class=feed tabindex=0>{''.join(items)}</div>"
+            f"<script>const TOKEN={json.dumps(TOKEN)};{REVIEW_JS}</script>")
+
+
+def to_review_count(db) -> int:
+    return db.one("SELECT COUNT(DISTINCT group_id) n FROM clips WHERE status='ready'")["n"]
+
+
+def discard_group(db, cid: int) -> None:
+    """Discard = delete the clip files (every part) and mark them rejected; the row stays so
+    the same moment isn't clipped again and the day's history still shows it."""
+    paths = []
+    for c in db.q("SELECT * FROM clips WHERE group_id=(SELECT group_id FROM clips WHERE id=?)", cid):
+        if c["status"] in ("posted",):
+            continue
+        db.x("UPDATE clips SET status='rejected' WHERE id=?", c["id"])
+        for p in (c["file"], c["thumb"]):
+            if p:
+                paths += [str(Path(p)), str(Path(p).with_suffix(".ass"))]
+    _delete(db, paths)
+
+
+def _delete(db, paths: list[str]) -> None:
+    """Delete files; on Windows one can still be open (a video still streaming), so retry
+    briefly and leave the rest for retry_deletes() on a later loop."""
+    left = []
+    for p in paths:
+        for _ in range(6):
+            try:
+                Path(p).unlink(missing_ok=True)
+                break
+            except PermissionError:
+                time.sleep(0.25)
+        else:
+            left.append(p)
+    if left:
+        db.kv_set("pending_deletes", sorted(set(db.kv_get("pending_deletes", []) + left)))
+
+
+def retry_deletes(db) -> None:
+    left = db.kv_get("pending_deletes", [])
+    if left:
+        db.kv_set("pending_deletes", [])
+        _delete(db, left)
+
+
 # ------------------------------------------------------------------ tabs
 def clip_cards(db, where: str, args=()) -> str:
     rows = db.q(f"SELECT * FROM clips WHERE {where} ORDER BY created_at DESC LIMIT 120", *args)
@@ -76,7 +245,7 @@ def clip_cards(db, where: str, args=()) -> str:
         if c["status"] in ("ready", "approved", "previewed", "failed"):
             btns += form(f"/clip/{c['id']}/approve", "<button class=p>Approve</button>") if c["status"] != "approved" else ""
             btns += " " + form(f"/clip/{c['id']}/post", "<button>Post now</button>")
-            btns += " " + form(f"/clip/{c['id']}/reject", "<button class=x>Reject</button>")
+            btns += " " + form(f"/clip/{c['id']}/discard", "<button class=x>Discard</button>")
         edit = form(f"/clip/{c['id']}/edit",
                     f"<label class=m>YouTube title</label><input name=yt_title value=\"{E(c['yt_title'] or '')}\">"
                     f"<label class=m>TikTok caption</label><textarea name=tiktok_caption rows=2>{E(c['tiktok_caption'] or '')}</textarea>"
@@ -228,7 +397,7 @@ def tab_queue(cfg, db) -> str:
 
 def tab_accounts(cfg, db) -> str:
     mode = cfg["posting"].get("mode", "preview")
-    appr = cfg["posting"].get("require_approval", False)
+    appr = cfg["posting"].get("require_approval", True)
     top = form("/settings", f"""<div class=row>
         <div><label class=m>Posting mode</label><select name=mode>
           <option value=preview {'selected' if mode == 'preview' else ''}>Preview: make clips + schedule, post nothing</option>
@@ -284,120 +453,17 @@ def tab_logs(cfg) -> str:
     return f"<h2>Logs</h2><pre>{E(chr(10).join(reversed(lines)))}</pre>"
 
 
-# ------------------------------------------------------------------ review feed
-REVIEW_CSS = """
-.feed{height:calc(100vh - 150px);overflow-y:scroll;scroll-snap-type:y mandatory;border-radius:12px}
-.item{height:calc(100vh - 150px);scroll-snap-align:start;display:flex;gap:18px;justify-content:center;align-items:center;padding:10px 0}
-.item video{height:100%;width:auto;max-width:56vw;aspect-ratio:9/16}
-.side{width:340px;max-width:40vw;display:flex;flex-direction:column;gap:10px}
-.big{font-size:17px;padding:14px;border-radius:10px;width:100%}
-.item.done{opacity:.35}.item .stamp{font-size:22px;font-weight:800}
-.parts button{margin-right:6px}.parts button.on{background:var(--acc);color:#000}
-@media (max-width:760px){.item{flex-direction:column}.item video{height:62%;max-width:100%}.side{width:100%;max-width:100%}}
-"""
-
-
-def day_bounds(cfg, day: str) -> tuple[str, str]:
-    """Local calendar day -> UTC iso range matching clips.created_at."""
-    from datetime import datetime, timedelta, timezone
-    d = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=cfg.tz)
-    return (d.astimezone(timezone.utc).isoformat(timespec="seconds"),
-            (d + timedelta(days=1)).astimezone(timezone.utc).isoformat(timespec="seconds"))
-
-
-def to_review_count(db) -> int:
-    return db.one("SELECT COUNT(DISTINCT group_id) n FROM clips WHERE status='ready'")["n"]
-
-
-REVIEW_JS = """<script>
-const T=__TOKEN__, feed=document.querySelector('.feed'), items=[...document.querySelectorAll('.item')];
-let cur=items[0];
-const io=new IntersectionObserver(es=>es.forEach(e=>{const v=e.target.querySelector('video');
-  if(e.isIntersecting&&e.intersectionRatio>.6){cur=e.target;v.play().catch(()=>{});}else{v.pause();}}),{root:feed,threshold:[.6]});
-items.forEach(i=>io.observe(i));
-function next(i,d){const k=items.indexOf(i)+d;if(items[k])feed.scrollTo({top:items[k].offsetTop-feed.offsetTop,behavior:'smooth'});}
-async function act(i,a){if(!i||i.classList.contains('done'))return;
-  const r=await fetch('/clip/'+i.dataset.id+'/'+a,{method:'POST',headers:{'X-Fetch':'1','Content-Type':'application/x-www-form-urlencoded'},body:'t='+encodeURIComponent(T)});
-  if(!r.ok){alert('failed: '+r.status);return;}
-  i.classList.add('done');i.querySelector('.stamp').textContent=a=='approve'?'✅ Approved':'🗑 Discarded';
-  i.querySelector('video').pause();next(i,1);}
-document.querySelectorAll('[data-act]').forEach(b=>b.onclick=()=>act(b.closest('.item'),b.dataset.act));
-document.querySelectorAll('.parts button').forEach(b=>b.onclick=()=>{const it=b.closest('.item'),v=it.querySelector('video');
-  it.querySelectorAll('.parts button').forEach(x=>x.classList.remove('on'));b.classList.add('on');v.src=b.dataset.src;v.play();});
-document.addEventListener('keydown',e=>{if(/INPUT|TEXTAREA/.test(e.target.tagName)||!cur)return;const k=e.key.toLowerCase();
-  if(k=='a')act(cur,'approve');else if(k=='d')act(cur,'discard');
-  else if(k=='j'||k=='arrowdown'){e.preventDefault();next(cur,1);}else if(k=='k'||k=='arrowup'){e.preventDefault();next(cur,-1);}
-  else if(k==' '){e.preventDefault();const v=cur.querySelector('video');v.paused?v.play():v.pause();}});
-</script>"""
-
-
-def tab_review(cfg, db, q) -> str:
-    from datetime import timedelta
-    today = cfg.now().date()
-    day = q.get("day", [str(today)])[0]
-    show = q.get("s", ["todo"])[0]
-    lo, hi = day_bounds(cfg, day)
-    statuses = {"todo": ("ready",), "approved": ("approved",), "discarded": ("rejected",),
-                "posted": ("posted", "previewed")}.get(show, ("ready",))
-    groups = db.q(f"SELECT group_id, MIN(id) id FROM clips WHERE created_at>=? AND created_at<? AND status IN "
-                  f"({','.join('?' * len(statuses))}) GROUP BY group_id ORDER BY MAX(score) DESC, MIN(id)",
-                  lo, hi, *statuses)
-    days = []
-    for i in range(7):
-        d = str(today - timedelta(days=i))
-        a, b = day_bounds(cfg, d)
-        n = db.one("SELECT COUNT(DISTINCT group_id) n FROM clips WHERE status='ready' AND created_at>=? AND created_at<?",
-                   a, b)["n"]
-        name = "Today" if i == 0 else "Yesterday" if i == 1 else d[5:]
-        days.append(f'<a href="?day={d}&s={show}" style="{"font-weight:700" if d == day else ""}">{name}'
-                    f'{f" ({n})" if n else ""}</a>')
-    tabs = " ".join(f'<a href="?day={day}&s={k}" style="{"font-weight:700" if k == show else ""}">{v}</a>'
-                    for k, v in [("todo", "To review"), ("approved", "Approved"), ("discarded", "Discarded"),
-                                 ("posted", "Posted")])
-    warn = ""
-    if not cfg["posting"].get("require_approval"):
-        btn = form("/approval", "<input type=hidden name=on value=1><button class=p>Only post clips I approve</button>")
-        warn = (f'<div class=box style="border-color:var(--bad)">⚠️ Approval is <b>off</b>: clips you haven\'t '
-                f'reviewed can still auto-post. {btn}</div>')
-    head = (f"<style>{REVIEW_CSS}</style>{warn}<div class=filters>{' '.join(days)}</div>"
-            f"<div class=filters style='margin:6px 0 10px'>{tabs} <span class=m> · keys: A approve, D discard, "
-            f"↑/↓ or J/K move, space play/pause</span></div>")
-    if not groups:
-        return head + ("<p class=m>Nothing left to review for this day. 🎉</p>" if show == "todo"
-                       else "<p class=m>Nothing here.</p>")
-    items = []
-    for g in groups:
-        parts = db.q("SELECT * FROM clips WHERE group_id=? ORDER BY part", g["group_id"])
-        c = parts[0]
-        pbtn = ""
-        if len(parts) > 1:
-            pbtn = "<div class=parts>" + "".join(
-                f'<button class="{"on" if i == 0 else ""}" data-src="/media/{p["id"]}">Part {p["part"]}</button>'
-                for i, p in enumerate(parts)) + "</div>"
-        secs = sum(p["end"] - p["start"] for p in parts)
-        acts = ""
-        if show != "posted":
-            acts = (('<button class="big p" data-act=approve>✅ Approve (A)</button>' if show != "approved" else "")
-                    + ('<button class="big x" data-act=discard>🗑 Discard (D)</button>' if show != "discarded" else ""))
-        items.append(
-            f'<div class=item data-id="{c["id"]}"><video src="/media/{c["id"]}" poster="/thumb/{c["id"]}" '
-            f'preload=metadata playsinline loop controls></video><div class=side>'
-            f'<div class=stamp></div>{pbtn}'
-            f'<div class=t style="font-size:17px">{E(c["yt_title"] or "")}</div>'
-            f'<div class=m>{E(c["creator"])} · {c["mode"]} · score {c["score"]} · heat {c["heat"]} · {secs:.0f}s'
-            f'{f" · {len(parts)} parts" if len(parts) > 1 else ""}{" · GTA 6" if c["is_gta6"] else ""}</div>'
-            f'<div class=m>{E(c["why"] or "")}</div>'
-            f'<div class=m>TikTok: {E(c["tiktok_caption"] or "")}</div>'
-            f'<div class=m><a href="{E(c["source_url"] or "#")}" target=_blank>original ↗</a></div>'
-            f'{acts}</div></div>')
-    return head + f"<div class=feed>{''.join(items)}</div>" + REVIEW_JS.replace("__TOKEN__", json.dumps(TOKEN))
-
-
 # ------------------------------------------------------------------ server
 def make_handler(cfg):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):  # quiet
             pass
+
+        def handle(self):
+            try:
+                super().handle()
+            except ConnectionError:  # browser dropped the connection (skipped video etc.)
+                pass
 
         def _send(self, code, body: bytes, ctype="text/html; charset=utf-8", extra=None):
             self.send_response(code)
@@ -442,7 +508,7 @@ def make_handler(cfg):
                         break
                     try:
                         self.wfile.write(chunk)
-                    except (BrokenPipeError, ConnectionResetError):
+                    except ConnectionError:  # viewer skipped/closed the video (incl. Windows aborts)
                         return
                     left -= len(chunk)
 
@@ -498,17 +564,11 @@ def make_handler(cfg):
         def _post(self, db, parts, data, back):
             if parts[0] == "clip":
                 cid, act = int(parts[1]), parts[2]
-                if act in ("approve", "reject"):
-                    db.x("UPDATE clips SET status=? WHERE group_id=(SELECT group_id FROM clips WHERE id=?)",
-                         "approved" if act == "approve" else "rejected", cid)
-                elif act == "discard":  # reject the whole multi-part group and delete its files
-                    for c in db.q("SELECT file, thumb FROM clips WHERE group_id=(SELECT group_id FROM clips WHERE id=?)",
-                                  cid):
-                        for f in (c["file"], c["thumb"]):
-                            if f:
-                                Path(f).unlink(missing_ok=True)
-                    db.x("UPDATE clips SET status='rejected' WHERE group_id=(SELECT group_id FROM clips WHERE id=?)",
-                         cid)
+                if act == "approve":
+                    db.x("UPDATE clips SET status='approved' WHERE status IN ('ready','approved','failed') "
+                         "AND group_id=(SELECT group_id FROM clips WHERE id=?)", cid)
+                elif act in ("discard", "reject"):
+                    discard_group(db, cid)
                 elif act == "post":
                     threading.Thread(target=lambda: scheduler.post_now(cfg, DB(cfg.db_path), cid), daemon=True).start()
                 elif act == "edit":
@@ -574,7 +634,7 @@ def apply_saved_settings(cfg, db) -> None:
     s = db.kv_get("settings")
     if s:
         cfg.raw["posting"]["mode"] = s.get("mode", cfg.raw["posting"].get("mode"))
-        cfg.raw["posting"]["require_approval"] = s.get("require_approval", False)
+        cfg.raw["posting"]["require_approval"] = s.get("require_approval", True)
 
 
 def serve(cfg) -> ThreadingHTTPServer:

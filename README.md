@@ -9,7 +9,8 @@ Everything is controlled from a **local dashboard** at http://localhost:8765:
 
 | Tab | What it's for |
 |---|---|
-| **Clips** | every edited clip it made: watch it, approve, reject, post now, edit captions |
+| **Review** | TikTok-style feed of each day's clips: **A** approve, **D** discard (deletes it), ↑/↓ to move. Multi-part clips are one item with Part buttons. Past days and approved/discarded/posted filters at the top |
+| **Clips** | every edited clip it made: watch it, approve, discard, post now, edit captions |
 | **Fast clips** | the streamers' own Twitch/Kick clips, made vertical and posted with no other editing |
 | **Follow** | paste a YouTube / Twitch / Kick link → Follow |
 | **Queue & schedule** | what's being processed, the ramp-up step, what was (or would be) posted |
@@ -50,9 +51,13 @@ and loudness, transcribes only those, then downloads only the minutes of video i
    git checkout claude/gta6-auto-clipper-as55qj
    python -m pip install -r requirements.txt
    ```
+   **NVIDIA GPU** (much faster transcription; config.yaml `whisper.device: cuda`, model `large-v3`):
+   `python -m pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12>=9,<10"`. Without a GPU set
+   `whisper.device: cpu` and `model: small`. Video encoding uses the GPU (NVENC) automatically
+   when it works and falls back to the CPU otherwise.
 3. Claude API key from console.anthropic.com: `setx ANTHROPIC_API_KEY "sk-ant-..."`, then open a new
-   terminal. Without a key, Fast clips still work (captions fall back to the clip's title), but
-   the edit path needs it.
+   terminal. Without a key, Fast clips still work (captions fall back to the clip's title); VODs and
+   uploads wait in the queue ("needs the Claude API key") and start once the key is set.
 4. Check everything: `python -m clipper doctor`. It tests packages, ffmpeg, the Claude key, Whisper,
    YouTube/Twitch/Kick access and a real render, and prints the fix for anything that fails.
 5. Try one link right away:
@@ -66,7 +71,8 @@ It's a TikTok-style feed of that day's clips: scroll through, watch, and press *
 are reviewed as one item (tap Part 1 / Part 2). Pick another day at the top to catch up.
 
 It starts in **Preview mode**: it follows, clips, and runs the posting schedule for real,
-but uploads nothing. Look through the Clips tab, and when you like what you see,
+but uploads nothing. Review clips in the **Review** tab (only approved clips are ever posted;
+turn that off in Accounts if you want it fully automatic), and when you like what you see,
 connect accounts (Accounts tab) and switch to **Live**.
 
 ### Keep it running

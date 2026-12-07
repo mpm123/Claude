@@ -48,7 +48,8 @@ Nogla, Wildcat), Kai Cenat, IShowSpeed, Jynxzi, Lacy, Stable Ronaldo, Marlon, an
   - 1080x1920 vertical with a blurred background;
   - word-by-word yellow captions and a hook title at the top;
   - a progress bar and a part badge;
-  - loudness normalized.
+  - loudness normalized;
+  - NVIDIA GPU encoding (NVENC) when available.
 - **Fast clips:** a separate mode that takes the platform's own popular Twitch/Kick clips (by view
   count) and posts them with only a vertical reframe and captions, no editing. These keep the
   Twitch/Kick branding.
@@ -111,7 +112,8 @@ Phone alerts come through the **ntfy** app: crashes, failed uploads, "submit now
 ## Hard rules (decided; don't change)
 - **No watermark removal, and no reposting other clippers' edits.** We clip from the original
   creator's VOD or video, or from the platform's own Twitch/Kick clips.
-- Only clip creators who allow it. Paid campaigns are the main way we get permission. Setting
+- Only clip creators who allow it. Paid campaigns are the main way we get permission (a creator with
+  campaign settings counts as allowed). Setting
   `require_clipping_permission: true` skips everyone else.
 - Official posting APIs only. Never commit `secrets/` (account tokens) or `data/`.
 
@@ -126,21 +128,23 @@ Phone alerts come through the **ntfy** app: crashes, failed uploads, "submit now
   `research`, `learn`, `summary`.
 - Code: GitHub `mpm123/claude`, branch `claude/gta6-auto-clipper-as55qj`.
 
-## Where it stands (Dec 2026)
-- **Everything is built and tested offline.** That covered fake downloads and AI, but real video
-  renders, the scheduler and the dashboard. It has **never run against the real YouTube, Twitch or
-  Kick sites yet**, because the cloud computer it was built on couldn't reach them. Expect small fixes
-  on the first real runs.
-- **No social accounts exist yet.**
+## Where it stands (Dec 7, 2026)
+- **First real run on the Windows PC (RTX 3080).** `doctor` passes except the Claude API key. A real
+  Kai Cenat Twitch clip downloaded, transcribed and rendered, and following works on YouTube, Twitch
+  and Kick. The Review tab works. Still in **Preview**.
+- Whisper (large-v3) runs on the GPU through the `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` pip
+  packages, and ffmpeg encodes with NVENC. Both fall back to CPU automatically. A 20 s clip takes
+  about 6 s to transcribe and 5 s to render.
+- The edit path (Claude picking moments from full VODs) hasn't run for real yet: it needs the API key.
+  Until then, VODs wait in the queue ("needs the Claude API key").
+- **No social accounts exist yet.** SETUP_ACCOUNTS.md walks through creating and connecting them.
 
 ## Next steps (the checklist)
-1. Clone the repo, install Python 3.11+, Git and ffmpeg (`winget install Gyan.FFmpeg`), then run
-   `python -m pip install -r requirements.txt`.
+1. ~~Clone the repo, install Python 3.11+, Git and ffmpeg, then `pip install -r requirements.txt`.~~
 2. Set the Claude API key: `setx ANTHROPIC_API_KEY "sk-ant-..."`, then open a new terminal.
-3. Run `python -m clipper doctor` and fix every ❌.
-4. Run `python -m clipper test <a recent Kai Cenat or IShowSpeed VOD or Twitch clip link>`, watch the
-   clips, and fix anything broken.
-5. Run `python -m clipper run`, open http://localhost:8765, and try the Review tab. Stay in **Preview**.
+3. ~~Run `python -m clipper doctor` and fix every ❌~~ (all fixed except the key).
+4. ~~Run `python -m clipper test` on a Kai Cenat Twitch clip.~~ Repeat on a full VOD once the key is set.
+5. Run `python -m clipper run`, open http://localhost:8765, and use the Review tab. Stay in **Preview**.
 6. Create the TikTok, Instagram (switched to a Creator account) and YouTube accounts. Set up the
    developer apps and connect them in the Accounts tab:
    - YouTube uploads are **private** until Google audits the app. Request the audit, or make videos

@@ -89,6 +89,27 @@ def video_size(path: Path) -> tuple[int, int]:
     return int(st["width"]), int(st["height"])
 
 
+X264 = ["-c:v", "libx264", "-preset", os.environ.get("CLIPPER_X264_PRESET", "medium"), "-crf", "20"]
+NVENC = ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-maxrate", "12M",
+         "-bufsize", "24M", "-bf", "2"]
+_encoder: list[str] | None = None
+
+
+def encoder() -> list[str]:
+    """NVIDIA GPU encoder when it works on this PC (much faster), else x264.
+    Force one with CLIPPER_ENCODER=x264 or nvenc."""
+    global _encoder
+    if _encoder is None:
+        want = os.environ.get("CLIPPER_ENCODER", "auto").lower()
+        _encoder = X264
+        if want in ("auto", "nvenc"):
+            ok = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                                 "color=black:s=256x256:d=0.2", *NVENC, "-f", "null", "-"], capture_output=True)
+            if ok.returncode == 0:
+                _encoder = NVENC
+    return _encoder
+
+
 def render(source: Path, out: Path, *, start: float, end: float, segments: list[dict] | None = None,
            hook: str = "", part: int = 1, parts: int = 1, layout: str = "blur",
            captions: bool = True, progress_bar: bool = True) -> Path:
@@ -103,7 +124,9 @@ def render(source: Path, out: Path, *, start: float, end: float, segments: list[
     if h >= w or layout == "fill":
         chain = f"[0:v]{fill},setsar=1[base]"
     else:
-        chain = (f"[0:v]split[a][b];[a]{fill},boxblur=20:2[bg];[b]crop=iw*0.72:ih,scale=1080:-2[fg];"
+        # blur at quarter size then scale up: looks the same as a full-size blur, ~10x cheaper
+        bg = "scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6:2,scale=1080:1920"
+        chain = (f"[0:v]split[a][b];[a]{bg}[bg];[b]crop=iw*0.72:ih,scale=1080:-2[fg];"
                  f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[base]")
     if progress_bar:
         chain += (f";color=c=0xFFD400:s=1080x12:d={dur:.2f}[pb];"
@@ -112,14 +135,18 @@ def render(source: Path, out: Path, *, start: float, end: float, segments: list[
     else:
         last = "base"
     chain += f";[{last}]ass={ass.name}[v]"
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-           "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", str(source.resolve()),
-           "-filter_complex", chain, "-map", "[v]", "-map", "0:a?",
-           "-c:v", "libx264", "-preset", os.environ.get("CLIPPER_X264_PRESET", "medium"), "-crf", "20", "-r", "30", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-b:a", "160k", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
-           "-movflags", "+faststart", out.name]
+    def cmd(enc):
+        return ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", str(source.resolve()),
+                "-filter_complex", chain, "-map", "[v]", "-map", "0:a?",
+                *enc, "-r", "30", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "160k", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+                "-movflags", "+faststart", out.name]
     # run inside the output folder so ass= needs no path escaping (Windows drive letters)
-    r = subprocess.run(cmd, cwd=out.parent, capture_output=True, text=True)
+    enc = encoder()
+    r = subprocess.run(cmd(enc), cwd=out.parent, capture_output=True, text=True)
+    if r.returncode != 0 and enc is not X264:  # GPU busy/unavailable: fall back to the CPU encoder
+        r = subprocess.run(cmd(X264), cwd=out.parent, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg failed: {r.stderr[-1500:]}")
     thumbnail(out)

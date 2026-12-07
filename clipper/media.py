@@ -61,16 +61,43 @@ def download_audio(url: str, out_dir: Path) -> Path:
 
 # ------------------------------------------------------------------ transcription
 _model = None
+_force_cpu = False
+
+
+def _add_cuda_dlls() -> None:
+    """Windows: faster-whisper (ctranslate2) needs cuBLAS/cuDNN for CUDA 12. They come from
+    the nvidia-cublas-cu12 / nvidia-cudnn-cu12 pip wheels; put their DLL folders on the path."""
+    import os
+    import sys
+    if sys.platform != "win32":
+        return
+    try:
+        import nvidia
+    except ImportError:
+        return
+    for root in getattr(nvidia, "__path__", []):
+        for sub in ("cublas", "cudnn"):
+            d = Path(root) / sub / "bin"
+            if d.is_dir() and str(d) not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = f"{d}{os.pathsep}{os.environ.get('PATH', '')}"
+                os.add_dll_directory(str(d))
 
 
 def _whisper(cfg):
     global _model
     if _model is None:
         from faster_whisper import WhisperModel
-        device = cfg["whisper"].get("device", "auto")
+        device = "cpu" if _force_cpu else cfg["whisper"].get("device", "auto")
+        if device != "cpu":
+            _add_cuda_dlls()
         _model = WhisperModel(cfg["whisper"]["model"], device=device,
                               compute_type="float16" if device == "cuda" else "int8")
     return _model
+
+
+def _is_gpu_error(e: Exception) -> bool:
+    s = str(e).lower()
+    return any(k in s for k in ("cuda", "cublas", "cudnn", "gpu"))
 
 
 def transcribe(cfg, media_file: Path, start: float = 0.0, end: float | None = None) -> list[dict]:
@@ -85,12 +112,20 @@ def transcribe(cfg, media_file: Path, start: float = 0.0, end: float | None = No
         src = media_file.with_name(media_file.stem + tag + ".wav")
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-t", f"{end - start:.2f}",
                         "-i", str(media_file), "-ac", "1", "-ar", "16000", str(src)], check=True)
-    segments, _ = _whisper(cfg).transcribe(str(src), word_timestamps=True, vad_filter=True)
-    out = []
-    for s in segments:
-        out.append({"start": round(s.start + start, 2), "end": round(s.end + start, 2), "text": s.text.strip(),
-                    "words": [{"start": round(w.start + start, 2), "end": round(w.end + start, 2), "word": w.word}
-                              for w in (s.words or [])]})
+    def run():
+        segments, _ = _whisper(cfg).transcribe(str(src), word_timestamps=True, vad_filter=True)
+        return [{"start": round(s.start + start, 2), "end": round(s.end + start, 2), "text": s.text.strip(),
+                 "words": [{"start": round(w.start + start, 2), "end": round(w.end + start, 2), "word": w.word}
+                           for w in (s.words or [])]} for s in segments]
+    global _model, _force_cpu
+    try:
+        out = run()
+    except RuntimeError as e:
+        if _force_cpu or not _is_gpu_error(e):
+            raise
+        log.warning("Whisper GPU failed (%s); switching to CPU for this session", e)
+        _model, _force_cpu = None, True
+        out = run()
     if src != media_file:
         src.unlink(missing_ok=True)
     cache.write_text(json.dumps(out), encoding="utf-8")

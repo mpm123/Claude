@@ -88,7 +88,9 @@ def _too_old(cfg, published: str | None) -> bool:
 
 
 def _allowed(cfg, f) -> bool:
-    return bool(f["clipping_allowed"]) or not cfg.get("require_clipping_permission", False)
+    """Joining a creator's paid campaign is permission to clip them."""
+    has_campaign = "campaign" in f.keys() and bool(f["campaign"])
+    return bool(f["clipping_allowed"]) or has_campaign or not cfg.get("require_clipping_permission", False)
 
 
 def _queue(cfg, db, f, platform, items) -> int:

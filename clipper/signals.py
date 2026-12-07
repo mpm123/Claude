@@ -15,7 +15,7 @@ import yt_dlp
 
 log = logging.getLogger("signals")
 BUCKET = 5.0
-HYPE = re.compile(r"(lmao|lmfao|lol|kekw|omegalul|lul|icant|💀|😂|🤣|hahah|w+ ?$|clip ?(it|that)|"
+HYPE = re.compile(r"(lmao|lmfao|lol|kekw|omegalul|lul|icant|💀|😂|🤣|hahah|(?:^|\s)w+\s*$|clip ?(it|that)|"
                   r"no ?way|nah+|bro+|crazy|insane|pog|holy|wtf|💯|🔥)", re.I)
 CLIP = re.compile(r"clip (it|that|this)", re.I)
 TS_RE = re.compile(r"(?<![\d:])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?![\d:])")

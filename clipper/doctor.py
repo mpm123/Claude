@@ -67,10 +67,19 @@ def run(cfg) -> int:
     try:
         t = time.time()
         from . import media
-        media._whisper(cfg)
-        add(_p(OK, f"Whisper '{cfg['whisper']['model']}' loaded ({time.time() - t:.0f}s)"))
+        model = media._whisper(cfg)
+        with tempfile.TemporaryDirectory() as d:
+            wav = Path(d) / "t.wav"
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "anoisesrc=d=3:a=0.05",
+                            "-ar", "16000", "-ac", "1", str(wav)], check=True)
+            segs, _ = model.transcribe(str(wav), vad_filter=False)  # runs the model for real (GPU libs load here)
+            list(segs)
+        dev = getattr(getattr(model, "model", None), "device", cfg["whisper"].get("device", "auto"))
+        add(_p(OK, f"Whisper '{cfg['whisper']['model']}' transcribes on {dev} ({time.time() - t:.0f}s)"))
     except Exception as e:  # noqa: BLE001
-        add(_p(BAD, f"Whisper failed: {e}", "set whisper.device: cpu in config.yaml, or a smaller model (base)"))
+        fix = ("python -m pip install nvidia-cublas-cu12 \"nvidia-cudnn-cu12>=9,<10\"  (NVIDIA GPU), "
+               "or set whisper.device: cpu in config.yaml")
+        add(_p(BAD, f"Whisper failed: {str(e)[:150]}", fix))
 
     # Network / sources
     import feedparser
