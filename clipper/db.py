@@ -107,6 +107,13 @@ CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 """
 
 
+MIGRATIONS = [
+    ("follows", "campaign", "TEXT"),          # JSON: paid clipping campaign rules for this creator
+    ("posts", "url", "TEXT"),                 # public link of the post
+    ("posts", "submitted", "INTEGER NOT NULL DEFAULT 0"),  # link submitted to the campaign
+]
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -117,6 +124,11 @@ class DB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        # upgrades for databases made by older versions
+        for table, col, decl in MIGRATIONS:
+            cols = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
         self.conn.commit()
 
     def q(self, sql: str, *args) -> list[sqlite3.Row]:
@@ -189,6 +201,6 @@ class DB:
         cols = ",".join(kw)
         return self.x(f"INSERT INTO clips({cols}) VALUES({','.join('?' for _ in kw)})", *kw.values())
 
-    def add_post(self, clip_id, platform, status, external_id=None, error=None):
-        return self.x("INSERT INTO posts(clip_id,platform,status,external_id,error,created_at) "
-                      "VALUES(?,?,?,?,?,?)", clip_id, platform, status, external_id, error, utcnow())
+    def add_post(self, clip_id, platform, status, external_id=None, error=None, url=None):
+        return self.x("INSERT INTO posts(clip_id,platform,status,external_id,error,url,created_at) "
+                      "VALUES(?,?,?,?,?,?,?)", clip_id, platform, status, external_id, error, url, utcnow())

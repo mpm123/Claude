@@ -86,6 +86,12 @@ class InstagramPoster:
     def connected(self, cfg) -> bool:
         return _token_file(cfg).exists()
 
+    def post_url(self, cfg, ext: str) -> str | None:
+        tok = _token(cfg)
+        r = requests.get(f"{_base(cfg)}/{ext}", params={"fields": "permalink", "access_token": tok["access_token"]},
+                         timeout=30).json()
+        return r.get("permalink")
+
     def post(self, cfg, clip) -> str:
         tok = _token(cfg)
         at, uid, base = tok["access_token"], tok["user_id"], _base(cfg)

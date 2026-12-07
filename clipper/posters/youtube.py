@@ -45,6 +45,9 @@ class YouTubePoster:
     def connected(self, cfg) -> bool:
         return cfg.secret(cfg["posting"]["youtube"]["token_file"]).exists()
 
+    def post_url(self, cfg, ext: str) -> str:
+        return f"https://www.youtube.com/shorts/{ext}"
+
     def post(self, cfg, clip) -> str:
         from googleapiclient.http import MediaFileUpload
 

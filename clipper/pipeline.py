@@ -11,7 +11,7 @@ import math
 import shutil
 from pathlib import Path
 
-from . import editor, media, picker, signals
+from . import campaigns, editor, media, picker, signals
 from .db import DB
 from .sources import recent_signal_titles
 
@@ -52,6 +52,23 @@ def _credit_url(row, t: float | None = None) -> str:
     return f"{url}?t={h}h{m}m{s}s"
 
 
+def _campaign(db, row):
+    return campaigns.rules(db.follow(row["follow_id"])) if row["follow_id"] else None
+
+
+def _brief(r) -> str:
+    if not r:
+        return ""
+    bits = [f"campaign: {r['name']}"]
+    if r.get("hashtags"):
+        bits.append(f"required hashtags: {r['hashtags']}")
+    if r.get("mentions"):
+        bits.append(f"required mentions: {r['mentions']}")
+    if r.get("min_seconds") or r.get("max_seconds"):
+        bits.append(f"length {r.get('min_seconds') or '?'}-{r.get('max_seconds') or '?'} s")
+    return "; ".join(bits)
+
+
 def _is_gta(cfg, *texts) -> bool:
     words = [w.lower() for w in cfg["clips"].get("gta6_keywords", [])]
     blob = " ".join(t or "" for t in texts).lower()
@@ -75,8 +92,10 @@ def _fast(cfg, db, row, info, work: Path) -> int:
     title = row["title"] or info.get("title", "")
     src = media.download_video(row["url"], work)
     fc = cfg.get("fast_clips", {}) or {}
+    camp = _campaign(db, row)
+    burn = bool(fc.get("captions")) or bool(camp and camp.get("captions_required"))
     segments = []
-    if fc.get("captions") or row["platform"] != "youtube_repost":
+    if burn or row["platform"] != "youtube_repost":
         try:
             segments = media.transcribe(cfg, src)
         except Exception as e:  # noqa: BLE001
@@ -87,6 +106,7 @@ def _fast(cfg, db, row, info, work: Path) -> int:
     except Exception as e:  # noqa: BLE001
         log.warning("caption writer unavailable (%s); using the clip title", e)
         text = _fallback_text(row["creator"], title)
+    campaigns.apply_text(camp, text)
 
     out = cfg.work_dir / "clips" / f"{row['key'].replace(':', '_')}.mp4"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -96,7 +116,7 @@ def _fast(cfg, db, row, info, work: Path) -> int:
         editor.thumbnail(out)
     else:
         editor.render(src, out, start=0, end=duration or media.duration_of(src), segments=segments,
-                      captions=bool(fc.get("captions")), progress_bar=False, layout=cfg["clips"].get("layout", "blur"))
+                      captions=burn, progress_bar=False, layout=cfg["clips"].get("layout", "blur"))
     views = info.get("view_count") or 0
     score = round(min(10.0, 2.5 + 1.5 * math.log10(max(views, 1))), 1) if views else 7.0
     db.add_clip(video_key=row["key"], follow_id=row["follow_id"], creator=row["creator"], priority=row["priority"],
@@ -139,6 +159,8 @@ def _edit(cfg, db, row, info, work: Path) -> int:
     title = row["title"] or info.get("title", "")
     hint = row["hint_seconds"]
     trend = recent_signal_titles(db, row["creator"])
+    camp = _campaign(db, row)
+    extra = {"length": campaigns.length_limits(camp, cfg), "brief": _brief(camp)}
 
     if hint is not None and hint >= 0:  # a clip channel pointed at a moment: grab around it
         sec = (max(0.0, hint - HINT_WINDOW), min(duration or hint + HINT_WINDOW, hint + HINT_WINDOW))
@@ -147,7 +169,7 @@ def _edit(cfg, db, row, info, work: Path) -> int:
         heat = signals.Heat(sec[1] - sec[0], loud=media.loudness_per_second(src), transcript=segs)
         moments = picker.pick_moments(cfg, creator=row["creator"], title=title, duration=sec[1] - sec[0],
                                       transcript=media.transcript_text(segs, heat.at),
-                                      hint=row["hint_title"], trend_titles=trend, max_clips=2)
+                                      hint=row["hint_title"], trend_titles=trend, max_clips=2, **extra)
         return _save(cfg, db, row, moments, title, heat, offset=sec[0], full_src=src)
 
     if duration <= c["short_video_minutes"] * 60:
@@ -158,7 +180,7 @@ def _edit(cfg, db, row, info, work: Path) -> int:
             return 0
         heat = _signals(cfg, row, info, src, duration, work, transcript=segs)
         moments = picker.pick_moments(cfg, creator=row["creator"], title=title, duration=duration,
-                                      transcript=media.transcript_text(segs, heat.at), trend_titles=trend)
+                                      transcript=media.transcript_text(segs, heat.at), trend_titles=trend, **extra)
         return _save(cfg, db, row, moments, title, heat, offset=0, full_src=src)
 
     # Long VOD: audio first, find the hot spots, transcribe only those.
@@ -176,7 +198,7 @@ def _edit(cfg, db, row, info, work: Path) -> int:
         blocks.append(f"--- hot spot {hms(a)}-{hms(b)}, peak at {hms(peak)} (heat {h:.1f}/10) ---\n"
                       + media.transcript_text(segs, heat.at))
     moments = picker.pick_moments(cfg, creator=row["creator"], title=title, duration=duration,
-                                  transcript="\n\n".join(blocks), trend_titles=trend)
+                                  transcript="\n\n".join(blocks), trend_titles=trend, **extra)
     return _save(cfg, db, row, moments, title, heat, offset=0, full_src=None, audio=audio, work=work, wins=wins)
 
 
@@ -185,8 +207,10 @@ def _save(cfg, db, row, moments, title, heat, *, offset: float, full_src: Path |
     """Render every part of every moment. Times in `moments` are in the analysed file's
     timeline; `offset` converts them to the original video's timeline."""
     c = cfg["clips"]
+    camp = _campaign(db, row)
     made = 0
     for m in moments:
+        campaigns.apply_text(camp, m)
         g_start = m.parts[0].start + offset
         group = f"{row['key']}:{int(g_start)}"
         if db.one("SELECT 1 FROM clips WHERE video_key=? AND ABS(start-?)<20", row["key"], g_start):

@@ -53,9 +53,11 @@ and loudness, transcribes only those, then downloads only the minutes of video i
 3. Claude API key from console.anthropic.com: `setx ANTHROPIC_API_KEY "sk-ant-..."`, then open a new
    terminal. Without a key, Fast clips still work (captions fall back to the clip's title), but
    the edit path needs it.
-4. Try one link right away:
+4. Check everything: `python -m clipper doctor`. It tests packages, ffmpeg, the Claude key, Whisper,
+   YouTube/Twitch/Kick access and a real render, and prints the fix for anything that fails.
+5. Try one link right away:
    `python -m clipper test https://www.youtube.com/watch?v=...` (or a Twitch VOD / Twitch clip link)
-5. Start everything: `python -m clipper run`, then open **http://localhost:8765**.
+6. Start everything: `python -m clipper run`, then open **http://localhost:8765**.
 
 It starts in **Preview mode**: it follows, clips, and runs the posting schedule for real,
 but uploads nothing. Look through the Clips tab, and when you like what you see,
@@ -91,6 +93,25 @@ setting `require_clipping_permission: true` makes the bot skip everyone else.
 The Repost option only works for channels you mark as having given permission, and it
 never touches watermarks.
 
+## Paid clipping campaigns (the money route)
+Creators pay clippers per 1,000 views through campaign platforms. **Content Rewards** is the
+biggest (about $1 per 1K views is typical, 10% fee); **Vyro** is a good second. Joining a campaign
+is also your permission to clip that creator. How it works:
+1. Make your TikTok / Instagram / YouTube accounts, then connect and verify **the same accounts**
+   on the campaign platform. Only posts from verified accounts get paid.
+2. Join a campaign and read its brief: required hashtags/@mentions, disclosure (#ad), length, platforms.
+3. In the dashboard **Follow** tab, open the creator's "paid campaign settings" and fill those in.
+   From then on every clip of that creator automatically gets the tags, mentions and disclosure,
+   respects the length limits, posts only to the allowed platforms, and gets burned-in captions if required.
+4. When a campaign clip posts, you get an urgent phone alert "SUBMIT to … now" with the link.
+   Submit it on the campaign page (fast: many campaigns want it within ~30 min), then click
+   **Mark submitted** in the **Campaigns** tab. TikTok drafts have no link until you post them from
+   the app; paste the link into the Campaigns tab afterwards.
+
+Common rejections: reused/duplicate clips, footage the campaign didn't allow, missing disclosure,
+wrong length, botted views. Views only count on **public** posts, so see the YouTube note above.
+Notes and sources: `research/CAMPAIGNS.md`.
+
 ## Files
 - `config.yaml`: settings (ramp, posting hours, clip lengths, signals, alerts)
 - `format_rules.md`: your clip and caption rules; `learned_rules.md`: written by the bot
@@ -98,5 +119,5 @@ never touches watermarks.
 - `secrets/`: account tokens (never commit this)
 
 ## Commands
-`run` · `test <link>` · `follow <link>` · `status` · `research` · `learn` · `summary`
+`run` · `doctor` · `test <link>` · `follow <link>` · `status` · `research` · `learn` · `summary`
 (`python -m clipper <command>`)

@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import scheduler, sources
+from . import campaigns, scheduler, sources
 from .db import DB
 from .posters import all_posters, app_secret, set_app_secrets
 
@@ -40,7 +40,7 @@ pre{background:#0b0d11;padding:12px;border-radius:8px;overflow:auto;max-height:7
 .filters a{margin-right:10px}h2{margin:6px 0 14px}.box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
 """
 
-TABS = [("clips", "Clips"), ("fast", "Fast clips"), ("follow", "Follow"), ("queue", "Queue & schedule"),
+TABS = [("clips", "Clips"), ("fast", "Fast clips"), ("follow", "Follow"), ("campaigns", "Campaigns"), ("queue", "Queue & schedule"),
         ("accounts", "Accounts"), ("logs", "Logs")]
 
 
@@ -130,16 +130,75 @@ def tab_follow(db) -> str:
         acts = (form(f"/follow/{r['id']}/toggle", f"<button>{'Pause' if r['active'] else 'Resume'}</button>") + " " +
                 form(f"/follow/{r['id']}/allow", "<button>Toggle allowed</button>") + " " +
                 form(f"/follow/{r['id']}/delete", "<button class=x>Unfollow</button>"))
+        camp = campaigns.rules(r)
+        cv = camp or campaigns.DEFAULT
+        def chk(p):
+            return "checked" if p in cv["platforms"] else ""
+        camp_form = form(f"/follow/{r['id']}/campaign", f"""
+            <div class=row><div><label class=m>Campaign name (blank = none)</label><input name=name value="{E(cv['name'])}"></div>
+            <div><label class=m>Campaign page link</label><input name=url value="{E(cv['url'])}"></div>
+            <div style="max-width:90px"><label class=m>$/1k views</label><input name=cpm value="{E(str(cv['cpm']))}"></div></div>
+            <div class=row><div><label class=m>Required hashtags</label><input name=hashtags value="{E(cv['hashtags'])}" placeholder="#kaicenat #ad"></div>
+            <div><label class=m>Required @mentions</label><input name=mentions value="{E(cv['mentions'])}"></div>
+            <div><label class=m>Disclosure text</label><input name=disclosure value="{E(cv['disclosure'])}" placeholder="#ad"></div></div>
+            <div class=row><div style="max-width:110px"><label class=m>Min sec</label><input name=min_seconds value="{E(str(cv['min_seconds']))}"></div>
+            <div style="max-width:110px"><label class=m>Max sec</label><input name=max_seconds value="{E(str(cv['max_seconds']))}"></div>
+            <div style="max-width:150px"><label class=m>Submit within (min)</label><input name=submit_minutes value="{cv['submit_minutes']}"></div>
+            <div><label class=m>Pays for</label><br>
+              <label><input type=checkbox name=p_youtube style="width:auto" {chk('youtube')}> YouTube</label>
+              <label><input type=checkbox name=p_tiktok style="width:auto" {chk('tiktok')}> TikTok</label>
+              <label><input type=checkbox name=p_instagram style="width:auto" {chk('instagram')}> Instagram</label></div>
+            <div><label><input type=checkbox name=captions_required style="width:auto" {'checked' if cv['captions_required'] else ''}>
+              always burn in captions (counts as an edit)</label></div>
+            <div style="max-width:110px"><button class=p>Save</button></div></div>""", cls="")
+        camp_cell = (f'<span class="pill ok">💰 {E(camp["name"])}{" · $" + E(str(camp["cpm"])) + "/1k" if camp["cpm"] else ""}</span>'
+                     if camp else "")
         vids = db.one("SELECT COUNT(*) n FROM videos WHERE follow_id=? AND status='done'", r["id"])["n"]
         trs.append(f"<tr style='opacity:{1 if r['active'] else .45}'><td><b>{E(r['name'])}</b> {badge}<br>"
                    f"<a class=m href='{E(r['url'])}' target=_blank>{E(r['url'])}</a></td><td>{r['platform']}</td>"
-                   f"<td>{E(what)}</td><td>P{r['priority']}</td><td>{perm}</td><td class=m>{vids} done<br>"
-                   f"polled {E((r['last_poll'] or 'never')[:16])}</td><td>{acts}</td></tr>")
+                   f"<td>{E(what)}</td><td>P{r['priority']}</td><td>{perm} {camp_cell}</td><td class=m>{vids} done<br>"
+                   f"polled {E((r['last_poll'] or 'never')[:16])}</td><td>{acts}</td></tr>"
+                   f"<tr><td colspan=7 style='border-top:0;padding-top:0'><details><summary class=m>paid campaign settings</summary>"
+                   f"{camp_form}</details></td></tr>")
     return (f"<h2>Follow</h2><div class=box>{add}</div><p class=m>Permission: only follow creators who allow "
             f"clipping (many run clip programs on Whop / Content Rewards that also pay per view). Repost "
             f"channels are only polled when marked allowed.</p>"
             f"<table><tr><th>Channel</th><th>Site</th><th>Doing</th><th>Pri</th><th>Permission</th><th>Stats</th>"
             f"<th></th></tr>{''.join(trs)}</table>")
+
+
+def tab_campaigns(cfg, db) -> str:
+    from datetime import datetime, timezone
+    camps = [(f, campaigns.rules(f)) for f in db.q("SELECT * FROM follows WHERE active=1")]
+    camps = [(f, c) for f, c in camps if c]
+    rows = db.q("SELECT p.*, c.yt_title, c.follow_id FROM posts p JOIN clips c ON c.id=p.clip_id "
+                "WHERE p.status='ok' AND p.platform IN ('youtube','tiktok','instagram') ORDER BY p.id DESC LIMIT 200")
+    now = datetime.now(timezone.utc)
+    todo, done = [], []
+    for p in rows:
+        f = db.follow(p["follow_id"]) if p["follow_id"] else None
+        camp = campaigns.rules(f)
+        if not camp:
+            continue
+        age = int((now - datetime.fromisoformat(p["created_at"])).total_seconds() // 60)
+        late = age > int(camp.get("submit_minutes", 30))
+        link = (f"<a href='{E(p['url'])}' target=_blank>{E(p['url'])}</a>" if p["url"] else
+                form(f"/post/{p['id']}/url", "<input name=url placeholder='paste the post link after posting from your phone'>"
+                     "<button>Save link</button>", cls=""))
+        tr = (f"<tr><td>{E(camp['name'])}</td><td>{p['platform']}</td><td>{E(p['yt_title'] or '')}</td><td>{link}</td>"
+              f"<td><span class='pill {'bad' if late and not p['submitted'] else 'acc'}'>{age} min ago</span></td><td>"
+              + (form(f"/post/{p['id']}/submitted", "<button class=p>Mark submitted</button>") if not p["submitted"]
+                 else "<span class='pill ok'>submitted</span>") + "</td></tr>")
+        (done if p["submitted"] else todo).append(tr)
+    head = "<tr><th>Campaign</th><th>Where</th><th>Clip</th><th>Post link</th><th>Posted</th><th></th></tr>"
+    lst = "".join(f"<li><b>{E(c['name'])}</b> → {E(f['name'])} · ${E(str(c['cpm']) or '?')}/1k · "
+                  f"pays for {', '.join(c['platforms'])} · <a href='{E(c['url'])}' target=_blank>campaign page</a></li>"
+                  for f, c in camps) or "<li class=m>No campaigns yet. Add one under Follow → paid campaign settings.</li>"
+    return (f"<h2>Paid campaigns</h2><div class=box><ul>{lst}</ul><p class=m>Campaigns only pay for posts from accounts "
+            f"you connected/verified on the campaign platform, and you submit each post link there quickly. "
+            f"You get a phone alert after every campaign post.</p></div>"
+            f"<h2>To submit</h2><table>{head}{''.join(todo) or '<tr><td colspan=6 class=m>nothing waiting</td></tr>'}</table>"
+            f"<h2 style='margin-top:24px'>Submitted</h2><table>{head}{''.join(done[:50])}</table>")
 
 
 def tab_queue(cfg, db) -> str:
@@ -293,7 +352,7 @@ def make_handler(cfg):
                     return self._redirect(mod.auth_url(cfg))
                 st = scheduler.status(cfg, db)
                 body = {"clips": lambda: tab_clips(db, q), "fast": lambda: tab_clips(db, q, fast=True),
-                        "follow": lambda: tab_follow(db), "queue": lambda: tab_queue(cfg, db),
+                        "follow": lambda: tab_follow(db), "campaigns": lambda: tab_campaigns(cfg, db), "queue": lambda: tab_queue(cfg, db),
                         "accounts": lambda: tab_accounts(cfg, db), "logs": lambda: tab_logs(cfg)}.get(tab)
                 if not body:
                     return self._send(404, b"not found", "text/plain")
@@ -342,6 +401,14 @@ def make_handler(cfg):
                               creator_follow_id=int(data["creator_follow_id"]) if data.get("creator_follow_id") else None,
                               clipping_allowed=1 if data.get("allowed") else 0,
                               fast_clips=1, auto_edit=0 if kind == "fast" else 1)
+            elif parts[0] == "post":
+                pid, act = int(parts[1]), parts[2]
+                if act == "submitted":
+                    db.x("UPDATE posts SET submitted=1 WHERE id=?", pid)
+                elif act == "url" and data.get("url", "").startswith("http"):
+                    db.x("UPDATE posts SET url=? WHERE id=?", data["url"].strip(), pid)
+            elif parts[0] == "follow" and parts[2] == "campaign":
+                db.x("UPDATE follows SET campaign=? WHERE id=?", campaigns.from_form(data), int(parts[1]))
             elif parts[0] == "follow":
                 fid, act = int(parts[1]), parts[2]
                 if act == "toggle":

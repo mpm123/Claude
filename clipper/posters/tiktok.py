@@ -79,6 +79,9 @@ class TikTokPoster:
     def connected(self, cfg) -> bool:
         return _token_file(cfg).exists()
 
+    def post_url(self, cfg, ext: str) -> str | None:
+        return None  # draft/inbox uploads only get a link once you post them in the app
+
     def post(self, cfg, clip) -> str:
         mode = _tc(cfg).get("mode", "draft")
         path = Path(clip["file"])

@@ -13,7 +13,7 @@ import logging
 import random
 from datetime import datetime, timedelta, timezone
 
-from . import alerts
+from . import alerts, campaigns
 from .db import DB, utcnow
 from .posters import connected_posters, outbox_copy
 
@@ -174,15 +174,28 @@ def publish(cfg, db: DB, clip) -> bool:
     if not posters:
         log.warning("live mode but no accounts connected; nothing posted")
         return False
+    camp = campaigns.rules(db.follow(clip["follow_id"])) if clip["follow_id"] else None
+    allowed = campaigns.platforms(camp)
+    if allowed:
+        posters = [p for p in posters if p.name in allowed] or posters
     any_ok = False
     for poster in posters:
         if poster.name == "youtube" and posted_today_on(db, now, "youtube") >= cfg["posting"]["youtube"].get("daily_upload_cap", 6):
             continue
         try:
             ext = poster.post(cfg, clip)
-            db.add_post(clip["id"], poster.name, "ok", external_id=ext)
+            try:
+                url = poster.post_url(cfg, ext)
+            except Exception:  # noqa: BLE001
+                url = None
+            db.add_post(clip["id"], poster.name, "ok", external_id=ext, url=url)
             any_ok = True
-            log.info("posted #%s to %s (%s)", clip["id"], poster.name, ext)
+            log.info("posted #%s to %s (%s)", clip["id"], poster.name, url or ext)
+            if camp:
+                where = url or f"{poster.name} drafts: post it from the app, then submit the link"
+                alerts.send(cfg, f"SUBMIT to {camp['name']} now",
+                            f"{clip['yt_title']}\n{where}\n{camp.get('url', '')}\n"
+                            f"(submit within {camp.get('submit_minutes', 30)} min)", urgent=True)
         except Exception as e:  # noqa: BLE001
             msg = f"{type(e).__name__}: {e}"
             db.add_post(clip["id"], poster.name, "error", error=msg[:2000])

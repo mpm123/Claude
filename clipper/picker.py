@@ -80,12 +80,16 @@ def system_prompt(cfg) -> str:
 
 def pick_moments(cfg, *, creator: str, title: str, transcript: str, duration: float,
                  hint: str | None = None, trend_titles: list[str] | None = None,
-                 max_clips: int | None = None) -> list[Moment]:
+                 max_clips: int | None = None, length: tuple[float, float] | None = None,
+                 brief: str = "") -> list[Moment]:
     c = cfg["clips"]
     max_clips = max_clips or c["max_clips_per_video"]
+    lo, hi = length or (float(c["min_seconds"]), float(c["max_seconds"]))
     lines = [f"Creator: {creator}", f"Title: {title}", f"Length: {duration:.0f} s",
-             f"Return at most {max_clips} moments. Each part {c['min_seconds']}-{c['max_seconds']} s, "
+             f"Return at most {max_clips} moments. Each part {lo:.0f}-{hi:.0f} s, "
              f"at most {c['max_parts']} parts per moment."]
+    if brief:
+        lines.append("This creator runs a paid clipping campaign; clips must follow its brief:\n" + brief)
     if hint:
         lines.append(f'A popular clip channel just posted this moment, titled "{hint}". Find it.')
     if trend_titles:
@@ -100,9 +104,9 @@ def pick_moments(cfg, *, creator: str, title: str, transcript: str, duration: fl
         parts = []
         for p in m.parts[: c["max_parts"]]:
             p.start, p.end = max(0.0, p.start), min(duration, p.end)
-            if p.end - p.start > c["max_seconds"]:
-                p.end = p.start + c["max_seconds"]
-            if p.end - p.start >= c["min_seconds"] - 5:
+            if p.end - p.start > hi:
+                p.end = p.start + hi
+            if p.end - p.start >= lo - 5:
                 parts.append(p)
         if parts and m.score >= c["min_score"]:
             m.parts = parts

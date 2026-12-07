@@ -4,6 +4,7 @@
                                    clipping, scheduling/posting, alerts, learning
   python -m clipper test URL       clip one video / VOD / Twitch clip right now and show the result
   python -m clipper follow URL     follow a channel from the command line
+  python -m clipper doctor         check that everything is installed and working
   python -m clipper status         queue / clips / posting overview
   python -m clipper research       study top Shorts in your niche -> learned_rules.md
   python -m clipper learn          learn from your own posts' views -> learned_rules.md
@@ -201,7 +202,7 @@ def cmd_status(cfg):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="clipper", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["run", "test", "follow", "status", "research", "learn", "summary"])
+    ap.add_argument("command", choices=["run", "doctor", "test", "follow", "status", "research", "learn", "summary"])
     ap.add_argument("arg", nargs="?")
     ap.add_argument("--config")
     a = ap.parse_args(argv)
@@ -217,6 +218,9 @@ def main(argv=None):
             log.critical("crashed: %s\n%s", e, traceback.format_exc())
             alerts.send(cfg, "clipper CRASHED (restarting)", f"{type(e).__name__}: {e}", urgent=True)
             sys.exit(1)
+    elif a.command == "doctor":
+        from . import doctor
+        sys.exit(doctor.run(cfg))
     elif a.command == "test":
         if not a.arg:
             sys.exit("usage: python -m clipper test <link>")
